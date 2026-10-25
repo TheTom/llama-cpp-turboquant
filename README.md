@@ -156,6 +156,7 @@ On CUDA, `TQ4_1S` weights are converted to `q8_0` at load time by default (best 
 | `GGML_TQ_NATIVE`                          | unset   | CUDA: `1` keeps `TQ4_1S` weights native instead of converting them to `q8_0` at load |
 | `GGML_CUDA_FUSE_CHAIN`                    | unset   | CUDA: `0` disables elementwise chain fusion |
 | `GGML_CUDA_Q8CACHE`                       | unset   | CUDA: `0` disables the per-graph shared q8_1 activation cache in `mmvq` |
+| `GGML_CUDA_MMVQ_MOE_N1`                   | unset   | HIP, RDNA4: `0` disables the dedicated MoE kernel for single-token `MUL_MAT_ID` |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable optional upstream attention rotation for K / V (TurboQuant manages its own rotation) |
 | `LLAMA_ATTN_ROT_K_NROT`                   | `64`    | Rotation size for the optional upstream K path (`0` = upstream default) |
 | `LLAMA_ATTN_ROT_DISABLE`                  | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
