@@ -573,9 +573,17 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    // leading rows without outputs are deferred catch-up rows carrying real batch
+    // inputs; they only contribute their K/V. The chain starts at the first output row.
+    int64_t n_catchup = 0;
+    while (n_catchup < n_tokens && ubatch.output && ubatch.output[n_catchup] == 0) {
+        n_catchup++;
+    }
+    const int64_t n_chain = n_tokens - n_catchup;
+
     // chained drafting: rows 1..n-1 take their inputs from the previous row's
     // in-graph argmax and hidden state, so one decode drafts n_tokens tokens
-    if (params.cparams.mtp_chain && ubatch.n_seqs_unq == 1 && ubatch.token) {
+    if (params.cparams.mtp_chain && n_chain >= 1 && ubatch.n_seqs_unq == 1 && ubatch.token) {
         const auto * mctx_kv = static_cast<const llama_kv_cache_context *>(mctx);
 
         // per-step causal masks: row j of the stock kq mask (the mask builder pads
@@ -678,15 +686,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
             return cur_b;
         };
-
-        // leading rows without outputs are deferred catch-up rows carrying real batch
-        // inputs; they only contribute their K/V. The chain starts at the first output row.
-        int64_t n_catchup = 0;
-        while (n_catchup < n_tokens && ubatch.output && ubatch.output[n_catchup] == 0) {
-            n_catchup++;
-        }
-        const int64_t n_chain = n_tokens - n_catchup;
-        GGML_ASSERT(n_chain >= 1);
 
         // project the whole ubatch in one pass, exactly like the stock path: the
         // host-buffer inputs must reach split ops as full leaf tensors, not views.
@@ -853,6 +852,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

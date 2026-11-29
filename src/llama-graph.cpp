@@ -4736,6 +4736,11 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
+    if (cparams.mtp_chain) {
+        // the chained MTP graph samples in-graph, its logits buffer holds [token, prob] pairs
+        return;
+    }
+
     if (samplers.empty() || !res->t_logits) {
         return;
     }

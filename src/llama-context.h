@@ -302,7 +302,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                              bool   mtp_chain) const;
 
     llm_graph_cb graph_get_cb() const;
 
