@@ -1241,13 +1241,28 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool moe_cache_fit) {
     if (!params.fit_params) {
+        return;
+    }
+
+    if (!common_params_should_fit_device_memory(params)) {
+        COM_INF("%s", "skipping device-memory auto-fit because a shared KV/compute arena is explicitly configured\n");
         return;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+
+    // Snapshot the pre-fit state so a failed fit can be rolled back to a
+    // documented fallback instead of continuing with an unproven placement.
+    const llama_model_params mparams_before = mparams;
+    const llama_context_params cparams_before = cparams;
+    const std::vector<float> tensor_split_before(
+            params.tensor_split, params.tensor_split + llama_max_devices());
+    const std::vector<llama_model_tensor_buft_override> tbo_before =
+        params.tensor_buft_overrides;
+    const common_moe_cache_params moe_cache_before = params.moe_cache;
 
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
@@ -1272,14 +1287,32 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
-        params.tensor_split,
-        params.tensor_buft_overrides.data(),
-        nullptr, // the MoE cache placement is decided for the main model
-        params.fit_params_target.data(),
-        params.fit_params_min_ctx,
-        has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    const common_params_fit_status fit_status = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            moe_cache_fit ? &params.moe_cache : nullptr,
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            has_draft || spec_mtp ? &extra : nullptr,
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+
+    if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+        throw std::runtime_error(
+            "failed to fit parameters to device memory (hard error); retry with -fit off");
+    }
+    if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
+        mparams = mparams_before;
+        cparams = cparams_before;
+        std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
+        params.tensor_buft_overrides = tbo_before;
+        params.moe_cache = moe_cache_before;
+        // Re-point at the restored arrays (the override vector may have moved).
+        mparams.tensor_split = params.tensor_split;
+        mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
+            ? nullptr : params.tensor_buft_overrides.data();
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1287,48 +1320,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (params.fit_params && !common_params_should_fit_device_memory(params)) {
-        COM_INF("%s", "skipping device-memory auto-fit because a shared KV/compute arena is explicitly configured\n");
-    }
-    if (common_params_should_fit_device_memory(params)) {
-        COM_TRC("%s", "fitting params to device memory ...\n");
-        COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
-        // Snapshot the pre-fit state so a failed fit can be rolled back to a
-        // documented fallback instead of continuing with an unproven placement.
-        const llama_model_params mparams_before = mparams;
-        const llama_context_params cparams_before = cparams;
-        const std::vector<float> tensor_split_before(
-                params.tensor_split, params.tensor_split + llama_max_devices());
-        const std::vector<llama_model_tensor_buft_override> tbo_before =
-            params.tensor_buft_overrides;
-        const common_moe_cache_params moe_cache_before = params.moe_cache;
-
-        const common_params_fit_status fit_status = common_fit_params(
-            params.model.get_paths(), &mparams, &cparams,
-            params.tensor_split,
-            params.tensor_buft_overrides.data(),
-            &params.moe_cache,
-            params.fit_params_target.data(),
-            params.fit_params_min_ctx,
-            /* extra = */ nullptr,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
-        if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
-            throw std::runtime_error(
-                "failed to fit parameters to device memory (hard error); retry with -fit off");
-        }
-        if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-            COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
-            mparams = mparams_before;
-            cparams = cparams_before;
-            std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
-            params.tensor_buft_overrides = tbo_before;
-            params.moe_cache = moe_cache_before;
-            // Re-point at the restored arrays (the override vector may have moved).
-            mparams.tensor_split = params.tensor_split;
-            mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
-                ? nullptr : params.tensor_buft_overrides.data();
-        }
-    }
+    // a single fit pass: it must know about the draft model, otherwise the placement it
+    // proves does not hold once the draft model is loaded next to the main one
+    common_fit_apply(params, mparams, cparams, /* moe_cache_fit = */ true);
 
     if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
         const char * mode = params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF ? "off" :
@@ -1343,7 +1337,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             COM_INF("MoE cache: mode=%s budget=free-minus-reserve%s; use -lv 4 for resolved backend state, actual pools, and statistics\n", mode, placement);
         }
     }
-    common_fit_apply(params, mparams, cparams);
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {

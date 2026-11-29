@@ -1070,7 +1070,8 @@ struct llama_model_params   common_model_params_to_llama  (      common_params &
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
-void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+// moe_cache_fit lets the fit decide the MoE cache placement
+void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams, bool moe_cache_fit = false);
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 
