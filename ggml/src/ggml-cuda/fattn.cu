@@ -2679,7 +2679,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 // pairs at which head dims: turbo56_matched and turbo234_matched there).
 //
 // The reachable (ncols1, ncols2) set for Q->ne[1] in {1..4} with GQA-packing is exactly
-// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} — the 7 compiled instances per D. Each ncols2
+// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} — the 7 compiled instances per D (no (8,1) at 512). Each ncols2
 // has an explicit dispatcher so ONLY those pairs are instantiated (an unguarded ncols1=8/ncols2
 // fallthrough would also instantiate uncompiled cases like (8,4) -> link error).
 
@@ -2737,7 +2737,11 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
         ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 4, 2, type_K, type_V>(ctx, dst);
         return;
     }
-    ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
+    if constexpr (DKQ <= 256) {
+        ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
+    } else {
+        GGML_ABORT("fatal error"); // supports_op needs GQA > 1 at head dim 512
+    }
 }
 
 // Fused turbo MMA decode for a K/V pair with a turbo5_0 / turbo6_0 side: maps the runtime K/V types onto the
@@ -3541,12 +3545,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        // a turbo5_0 / turbo6_0 side with a turbo partner, at head dims 128, 256 and 512 (Gemma 4 global layers):
-        // the pairs with instances in fattn-mma-turbo.cuh. At 512 every other turbo pair gets the f16 conversion, and
-        // so does turbo6/turbo6 for a single token: there the fused kernel was 14% slower than the conversion
-        // (RTX 2080 Ti, 32k KV, 2 KV heads x GQA 8), while 2-4 token batches were 1.5x faster fused.
+        // a turbo5_0 / turbo6_0 side with a turbo partner, at head dims 128, 256 and 512 (Gemma 4 global layers; CUDA
+        // only): the pairs with instances in fattn-mma-turbo.cuh. turbo6/turbo6 single-token decode at 512 stays on the
+        // f16 conversion.
+#if defined(GGML_USE_HIP)
+        constexpr bool turbo56_d512 = false;
+#else
+        constexpr bool turbo56_d512 = true;
+#endif // defined(GGML_USE_HIP)
         const bool turbo56_matched = ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
-            (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
+            (Q->ne[0] == 128 || Q->ne[0] == 256 || (Q->ne[0] == 512 && turbo56_d512)) &&
             !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
         // turbo4/turbo4 and turbo3/turbo3 at head dims 128 and 256, turbo2/turbo2 at 128 only. turbo2 + head dim 256
         // intentionally has NO fused case (routes to VEC): at 2-bit KV the fused path's GQA-pack saving is tiny
@@ -3562,7 +3570,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 switch (Q->ne[0]) {
                     case 128: ggml_cuda_flash_attn_ext_mma_turbo56<128>(ctx, dst); return;
                     case 256: ggml_cuda_flash_attn_ext_mma_turbo56<256>(ctx, dst); return;
+#if !defined(GGML_USE_HIP)
                     case 512: ggml_cuda_flash_attn_ext_mma_turbo56<512>(ctx, dst); return;
+#endif // !defined(GGML_USE_HIP)
                     default:  GGML_ABORT("fatal error");
                 }
             }

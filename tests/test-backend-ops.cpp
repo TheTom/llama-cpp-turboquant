@@ -10774,11 +10774,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // every turbo pair with a turbo5_0 / turbo6_0 side (fused MMA decode at head dims 128, 256 and 512 for the pairs
-    // compiled in this build, f16 conversion for the others), plus q8_0/turbo5 and turbo5/q8_0 (f16 conversion at
-    // 512): the Gemma 4 global-layer shape, 2 KV heads x 8 query heads (1 token and 2-4 token draft batches), and
-    // GQA 4, 2 and 1, so every fused column config runs at 128 and 256; kv 113 ends in a partial KV tile. At 512
-    // the op needs GQA > 1 and kv % 256 == 0, so the GQA 1 and kv 113 cases report "not supported" there
+    // every turbo pair with a turbo5_0 / turbo6_0 side, plus q8_0/turbo5 and turbo5/q8_0, at GQA 8, 4, 2 and 1 and 1-4
+    // tokens (every fused column config); kv 113 ends in a partial KV tile. 512 supports only GQA > 1 and kv % 256 == 0
     {
         std::vector<std::pair<ggml_type, ggml_type>> kv_pairs = {
             {GGML_TYPE_Q8_0, GGML_TYPE_TURBO5_0}, {GGML_TYPE_TURBO5_0, GGML_TYPE_Q8_0}};
