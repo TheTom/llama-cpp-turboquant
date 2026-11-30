@@ -3861,7 +3861,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     // TQ weights take a device-routed matvec at small batch, which is capture-safe. The
     // large-batch fallback synchronizes the stream.
-    if (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) {
+    if (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S || src0->type == GGML_TYPE_TQ3_4S) {
         return dst->ne[2] > MMVQ_MAX_BATCH_SIZE || !ggml_is_contiguous(src1);
     }
 

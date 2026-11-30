@@ -6155,11 +6155,12 @@ struct test_mul_mat_id : public test_case {
     const int64_t n;
     const int64_t k;
     const int64_t m_v; // rows of as in memory, the experts of as are strided for m_v > m, no view for m_v == 0
+    const int64_t b_v; // row padding for b: its rows sit b_v rows apart, so b is not contiguous for b_v > 1
     const bool ids_offset;
     const bool skip; // set some ids to a negative value
 
     std::string vars() override {
-        return VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip);
+        return VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, m_v, b_v, ids_offset, skip);
     }
 
     double max_nmse_err() override {
@@ -6187,11 +6188,12 @@ struct test_mul_mat_id : public test_case {
     test_mul_mat_id(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
             int64_t m = 32, int64_t n = 32, int64_t k = 32,
-            int64_t m_v = 0, bool ids_offset = false, bool skip = false)
+            int64_t m_v = 0, bool ids_offset = false, bool skip = false, int64_t b_v = 0)
         : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b),
-            m(m), n(n), k(k), m_v(m_v), ids_offset(ids_offset), skip(skip) {
+            m(m), n(n), k(k), m_v(m_v), b_v(b_v), ids_offset(ids_offset), skip(skip) {
             GGML_ASSERT(n_used <= n_mats);
             GGML_ASSERT(m_v == 0 || m_v > m);
+            GGML_ASSERT(b_v == 0 || b_v > 1);
         }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6209,7 +6211,17 @@ struct test_mul_mat_id : public test_case {
             ggml_set_name(ids, "view_of_ids");
         }
 
-        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_tensor * b = nullptr;
+        if (b_v == 0) {
+            b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        } else {
+            // b is a view of a wider base, so its rows are strided and it is not contiguous.
+            // The dim 2 stride stays packed, which is what the CUDA mul_mat_id fallback needs.
+            const int64_t ne1 = this->b ? 1 : n_used;
+            const size_t ts   = ggml_type_size(type_b);
+            ggml_tensor * b_base = ggml_new_tensor_3d(ctx, type_b, k, b_v * ne1, n);
+            b = ggml_view_3d(ctx, b_base, k, ne1, n, b_v * k * ts, ne1 * b_v * k * ts, 0);
+        }
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
@@ -14029,6 +14041,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, n_used, b, 512, n, 256));
                 }
             }
+        }
+    }
+
+    // TurboQuant MUL_MAT_ID with a strided src1. The device-routed TQ matvec needs a contiguous
+    // src1, so a strided one falls through to the cuBLAS fallback, which synchronizes the
+    // stream. The CUDA-graph safety check must report that, or the fallback asserts.
+    for (ggml_type type_a : {GGML_TYPE_TQ3_1S, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_4S}) {
+        for (int n : {1, 4, 8, 9}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 512, n, 256, 0, false, false, 4));
         }
     }
 
