@@ -364,6 +364,7 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
     cparams.moe_cache_mode       = params.moe_cache_mode;
     cparams.moe_cache_budget_mib = params.moe_cache_budget_mib;
 
@@ -2335,9 +2336,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
+    if (n_tokens_all > cparams.n_batch) {
+        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
+                __func__, n_tokens_all, cparams.n_batch);
+        return -1;
+    }
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -3020,6 +3029,13 @@ uint32_t llama_context::graph_max_nodes() const {
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    }
+
+    // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+    // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+    // models with few tensors per layer (e.g. fused QKV)
+    if (cparams.kv_quantized) {
+        res += 16u*model.hparams.n_layer_all;
     }
 
     if (cparams.training) {
