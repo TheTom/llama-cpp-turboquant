@@ -10774,8 +10774,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // every turbo pair with a turbo5_0 / turbo6_0 side, plus q8_0/turbo5 and turbo5/q8_0, at GQA 8, 4, 2 and 1 and 1-4
-    // tokens (every fused column config); kv 113 ends in a partial KV tile. 512 supports only GQA > 1 and kv % 256 == 0
+    // Every turbo pair with a turbo5_0 / turbo6_0 side, plus q8_0/turbo5 and turbo5/q8_0, at GQA 8, 4, 2 and 1 and 1-4 tokens (every fused column config).
+    // kv 113 ends in a partial KV tile. 512 supports only GQA > 1 and kv % 256 == 0.
     {
         std::vector<std::pair<ggml_type, ggml_type>> kv_pairs = {
             {GGML_TYPE_Q8_0, GGML_TYPE_TURBO5_0}, {GGML_TYPE_TURBO5_0, GGML_TYPE_Q8_0}};

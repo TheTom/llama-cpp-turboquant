@@ -2679,7 +2679,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 // pairs at which head dims: turbo56_matched and turbo234_matched there).
 //
 // The reachable (ncols1, ncols2) set for Q->ne[1] in {1..4} with GQA-packing is exactly
-// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} — the 7 compiled instances per D (no (8,1) at 512). Each ncols2
+// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} - the 7 compiled instances per D (no (8,1) at 512). Each ncols2
 // has an explicit dispatcher so ONLY those pairs are instantiated (an unguarded ncols1=8/ncols2
 // fallthrough would also instantiate uncompiled cases like (8,4) -> link error).
 
@@ -2788,8 +2788,7 @@ static void ggml_cuda_flash_attn_ext_mma_turbo56(ggml_backend_cuda_context & ctx
 // reduction trees (tensor-core fragment order vs per-thread VEC order), so a near-tie greedy
 // token can flip (~1 in ~25 tokens on a hard tie). This is the same irreducible f16-order
 // difference that exists between the base f16-MMA and f16-VEC kernels — not a regression — but
-// it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 is the VEC kill-switch for anyone who
-// needs that identity guarantee back.
+// it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 returns to the generic dispatch (VEC for 1-token steps at D 128/256).
 static bool ggml_cuda_turbo_mma_fused() {
     static const bool v = []{
         const char * s = getenv("GGML_TURBO_MMA_FUSED");
@@ -3539,15 +3538,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // turbo234_matched onto the GQA-packed MMA path (KV read once per head-group instead of per query head). Q is
     // ALREADY graph-rotated (src/llama-graph.cpp) and the FA output is inverse-rotated there, so this
     // path does NO inline FWHT and NO src swap. GGML_TURBO_MMA_FUSED=0 falls straight through
-    // to the generic dispatch (kill-switch): VEC at D 128/256, f16 conversion + MMA-f16 at D=512.
+    // to the generic dispatch (kill-switch): VEC only for the smallest steps at D 128/256, else f16 conversion + MMA-f16.
     {
         const ggml_tensor * Q = dst->src[0];
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        // a turbo5_0 / turbo6_0 side with a turbo partner, at head dims 128, 256 and 512 (Gemma 4 global layers; CUDA
-        // only): the pairs with instances in fattn-mma-turbo.cuh. turbo6/turbo6 single-token decode at 512 stays on the
-        // f16 conversion.
+        // A turbo5_0 / turbo6_0 side with a turbo partner, at head dims 128, 256 and 512 (512 on CUDA only): the pairs in fattn-mma-turbo.cuh.
+        // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
 #if defined(GGML_USE_HIP)
         constexpr bool turbo56_d512 = false;
 #else
