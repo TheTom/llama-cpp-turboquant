@@ -30,8 +30,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int  nbatch_K2      = ggml_cuda_fattn_mma_turbo_nbatch_2(DKQ, ncols); // same widths as the kernel
+    const int  nbatch_V2      = ggml_cuda_fattn_mma_turbo_nbatch_2(DV,  ncols);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
 
@@ -43,8 +43,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
     // turbo4 never aliases V onto K.
     constexpr bool V_is_K_view = false;
 
-    // must match the swizzled tile stride flash_attn_ext_turbo{2,3,4}_load_tile write through
-    // (fattn-mma-f16.cuh's turbo_store_h2 / bytes_rc), same helper as fattn-mma-f16.cuh:2287.
+    // must match the swizzled tile stride the turbo tile loaders write through
+    // (fattn-mma-f16.cuh's turbo_store_u4 / bytes_rc), same helper as the f16 kernel's launch.
     const int stride_tile_K = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_K2, cc);
     const int stride_tile_V = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_V2, cc);
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K, stride_tile_V) * sizeof(half2);
@@ -105,13 +105,17 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 
 // The reachable (ncols1, ncols2) set for Q->ne[1] in {1..4} with turing_mma_available
 // is exactly: (1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1). Declare those externs only.
-#define DECL_FATTN_MMA_TURBO_ALL(DKQ, DV, tK, tV)        \
+// Head dim 512 needs GQA > 1, so it has no (8,1): DECL_FATTN_MMA_TURBO_GQA.
+#define DECL_FATTN_MMA_TURBO_GQA(DKQ, DV, tK, tV)        \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 1, 8, tK, tV); \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 2, 8, tK, tV); \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 4, 8, tK, tV); \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 2, 4, tK, tV); \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 4, 4, tK, tV); \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 4, 2, tK, tV); \
+
+#define DECL_FATTN_MMA_TURBO_ALL(DKQ, DV, tK, tV)        \
+    DECL_FATTN_MMA_TURBO_GQA(DKQ, DV, tK, tV)            \
     extern DECL_FATTN_MMA_TURBO_CASE(DKQ, DV, 8, 1, tK, tV); \
 
 DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
@@ -120,16 +124,55 @@ DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);
 DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);
 DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
 DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
-DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO6_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO6_0);
-DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO5_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO5_0);
-// turbo6_0 / turbo5_0 K over a turbo3 V: the 6-or-5-bit K, 3-bit V pairs
-DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0);
-DECL_FATTN_MMA_TURBO_ALL(128, 128, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0);
-// turbo4 V under a turbo6_0 / turbo5_0 K, and turbo5_0 V under a turbo6_0 K (head dim 256 only)
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO4_0);
-DECL_FATTN_MMA_TURBO_ALL(256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0);
+
+// Pairs with a turbo5_0 / turbo6_0 side, at head dims 128, 256 and 512 (Gemma 4 global layers): turbo6/turbo5 K
+// over a turbo V, and turbo2/3/4 K over a turbo6/turbo5 V. Without GGML_CUDA_FA_ALL_QUANTS only the pairs that
+// ggml_cuda_fattn_turbo56_pair_supported (fattn.cu) accepts are compiled; keep in sync with
+// ggml_cuda_fattn_mma_turbo56_pair_compiled below and with the fattn-mma-turbo-instance-dkq*-k5/k6/v56 files.
+// The head dim 512 instances are CUDA only (HIP never dispatches them).
+#define DECL_FATTN_MMA_TURBO_56_BASE(DECL, D) \
+    DECL(D, D, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO6_0) \
+    DECL(D, D, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0) \
+    DECL(D, D, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0) \
+    DECL(D, D, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0) \
+    DECL(D, D, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO5_0) \
+    DECL(D, D, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO4_0) \
+    DECL(D, D, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0)
+
+#define DECL_FATTN_MMA_TURBO_56_EXTRA(DECL, D) \
+    DECL(D, D, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO2_0) \
+    DECL(D, D, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO6_0) \
+    DECL(D, D, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO2_0) \
+    DECL(D, D, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO6_0) \
+    DECL(D, D, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0) \
+    DECL(D, D, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO6_0) \
+    DECL(D, D, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO5_0) \
+    DECL(D, D, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO6_0) \
+    DECL(D, D, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO5_0)
+
+DECL_FATTN_MMA_TURBO_56_BASE(DECL_FATTN_MMA_TURBO_ALL, 128)
+DECL_FATTN_MMA_TURBO_56_BASE(DECL_FATTN_MMA_TURBO_ALL, 256)
+#if !defined(GGML_USE_HIP)
+DECL_FATTN_MMA_TURBO_56_BASE(DECL_FATTN_MMA_TURBO_GQA, 512)
+#endif // !defined(GGML_USE_HIP)
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+DECL_FATTN_MMA_TURBO_56_EXTRA(DECL_FATTN_MMA_TURBO_ALL, 128)
+DECL_FATTN_MMA_TURBO_56_EXTRA(DECL_FATTN_MMA_TURBO_ALL, 256)
+#if !defined(GGML_USE_HIP)
+DECL_FATTN_MMA_TURBO_56_EXTRA(DECL_FATTN_MMA_TURBO_GQA, 512)
+#endif // !defined(GGML_USE_HIP)
+#endif // GGML_CUDA_FA_ALL_QUANTS
+
+// true if the fused MMA path has instances for this K/V pair with a turbo5_0 / turbo6_0 side (see the lists above)
+static constexpr bool ggml_cuda_fattn_mma_turbo56_pair_compiled(const ggml_type k, const ggml_type v) {
+    const bool k56 = k == GGML_TYPE_TURBO5_0 || k == GGML_TYPE_TURBO6_0;
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+    const bool v56 = v == GGML_TYPE_TURBO5_0 || v == GGML_TYPE_TURBO6_0;
+    const bool k_turbo = k56 || k == GGML_TYPE_TURBO2_0 || k == GGML_TYPE_TURBO3_0 || k == GGML_TYPE_TURBO4_0;
+    const bool v_turbo = v56 || v == GGML_TYPE_TURBO2_0 || v == GGML_TYPE_TURBO3_0 || v == GGML_TYPE_TURBO4_0;
+    return (k56 && v_turbo) || (v56 && k_turbo);
+#else
+    return k56 && (v == k || v == GGML_TYPE_TURBO3_0 || v == GGML_TYPE_TURBO4_0 ||
+                   (k == GGML_TYPE_TURBO6_0 && v == GGML_TYPE_TURBO5_0));
+#endif // GGML_CUDA_FA_ALL_QUANTS
+}
