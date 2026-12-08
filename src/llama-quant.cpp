@@ -337,6 +337,13 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // Engram gate is an elementwise weight (ggml_mul), not a matmul operand
     quantize &= name.find("engram_gate.weight") == std::string::npos;
 
+    // hy_v4_flash: these are ggml_add operands
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        quantize &= name.find("engram_kv_b.weight")            == std::string::npos;
+        quantize &= name.find("engram_hc_scale.weight")        == std::string::npos;
+        quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
+    }
+
     // these are very small (e.g. 4x4)
     quantize &= name.find("altup")  == std::string::npos;
     quantize &= name.find("laurel") == std::string::npos;
@@ -976,7 +983,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     };
 
     // Quantization types
-    constexpr ggml_type quant_types[] = {
+    static constexpr ggml_type quant_types[] = {
         GGML_TYPE_IQ1_S,
         GGML_TYPE_IQ1_M,
         GGML_TYPE_IQ2_XXS,
@@ -1000,16 +1007,16 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_BF16,
     };
 
-    constexpr double EPSILON = 1e-12;
-    constexpr double INFINITE = std::numeric_limits<double>::infinity();
-    constexpr uint64_t STATE_MAGIC = 0x4250572d5632; // "BPW-V2"
-    constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
-    constexpr float ffn_down_boost = 6.0f;
-    constexpr float output_boost = 3.0f;
-    constexpr float tied_embd_boost = 2.5f;
-    constexpr float attn_v_boost = 1.25f;
-    constexpr float boost_taper = 2.2f; // boost starves other tensors below 2.2 bpw
-    constexpr double downward_threshold = 0.08; // potential gains smaller than 8% are not trusted
+    static constexpr double EPSILON = 1e-12;
+    static constexpr double LQ_INFINITE = std::numeric_limits<double>::infinity();
+    static constexpr uint64_t STATE_MAGIC = 0x4250572d5632; // "BPW-V2"
+    static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
+    static constexpr float ffn_down_boost = 6.0f;
+    static constexpr float output_boost = 3.0f;
+    static constexpr float tied_embd_boost = 2.5f;
+    static constexpr float attn_v_boost = 1.25f;
+    static constexpr float boost_taper = 2.2f; // boost starves other tensors below 2.2 bpw
+    static constexpr double downward_threshold = 0.08; // potential gains smaller than 8% are not trusted
     const char * func = __func__;
 
     // --target-exclude must leave at least one quant type in the pool
@@ -1559,7 +1566,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
                 const double rsn = (* ptr_row_sq_norm)[row_idx];
                 const double m_norm = rsn > EPSILON ? w_err / rsn : 0.0;
-                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : INFINITE);
+                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : LQ_INFINITE);
 
                 off += (size_t)n_per_row;
             }
@@ -1765,7 +1772,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         constexpr float eps_norm = 1e-8f;
         constexpr float eps_eig = EPSILON;
         constexpr int jacobi_sweeps = 20;
-        if (total_rows_sampled < 1 || n_per_row < 1) { return INFINITE; }
+        if (total_rows_sampled < 1 || n_per_row < 1) { return LQ_INFINITE; }
 
         const int64_t m = total_rows_sampled;
         const int64_t n = n_per_row;
@@ -1916,7 +1923,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         const int64_t valid_m = (int64_t)norm_matrix.size() / n;
-        if (valid_m < 2) { return INFINITE; }
+        if (valid_m < 2) { return LQ_INFINITE; }
         const bool hmt_direct = valid_m >= target_rank;
         const bool hmt_transpose = !hmt_direct && n >= target_rank;
 
@@ -1926,10 +1933,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         // Estimate the condition number (kappa)
         auto condition_number = [&](const std::vector<float> & eigenvalues) -> float {
-            if ((int64_t)eigenvalues.size() < k) { return INFINITE; }
+            if ((int64_t)eigenvalues.size() < k) { return LQ_INFINITE; }
             const float sigma_max = std::sqrt(std::max(0.0f, eigenvalues[0]));
             const float sigma_min = std::sqrt(std::max(0.0f, eigenvalues[k - 1]));
-            if (sigma_min <= eps_eig) { return INFINITE; }
+            if (sigma_min <= eps_eig) { return LQ_INFINITE; }
 
             return sigma_max / sigma_min;
         };
@@ -2473,7 +2480,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 [](const auto & a, const auto &b) { return a.bytes == b.bytes; }), candidates.end());
 
             std::vector<type_scores> hull;
-            double min_err = INFINITE;
+            double min_err = LQ_INFINITE;
             for(const auto & c : candidates) {
                 if (c.error < min_err) {
                     min_err = c.error;
@@ -2826,8 +2833,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             mu_hi *= 2.0;
         } while(++safety < 60);
 
-        double gap_under = INFINITE;
-        double gap_over = INFINITE;
+        double gap_under = LQ_INFINITE;
+        double gap_over = LQ_INFINITE;
 
         for(int i = 0; i < 40; ++i) {
             double mu = 0.5 * (mu_lo + mu_hi);
@@ -2938,7 +2945,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         size_t cb = current_bytes();
         while (cb > budget) {
             int best = -1;
-            double best_score = INFINITE;
+            double best_score = LQ_INFINITE;
             for (size_t i = 0; i < all_tensors.size(); ++i) {
                 const auto & tn = all_tensors[i];
                 if (tn.choice == 0) { continue; }
@@ -3004,7 +3011,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 };
 
                 ggml_type fill = GGML_TYPE_Q8_0;
-                double fill_bpw = INFINITE;
+                double fill_bpw = LQ_INFINITE;
                 int fill_rank = 3;
                 for (const ggml_type t : quant_types) {
                     if (!ggml_is_quantized(t)) { continue; }
@@ -3019,7 +3026,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     }
                 }
 
-                if (fill_bpw == INFINITE && qs.ignored_types[fill]) {
+                if (fill_bpw == LQ_INFINITE && qs.ignored_types[fill]) {
                     LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n", func, ggml_type_name(fill));
                 } else {
                     size_t locked_bytes = 0;
