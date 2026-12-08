@@ -189,7 +189,7 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_CLOVER_MOE ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
-            model.arch == LLM_ARCH_BAILINGMOE3);
+            model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
     cparams.kv_stream_arena_mib = params.kv_stream_arena_mib;
 
