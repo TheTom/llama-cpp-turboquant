@@ -5128,14 +5128,6 @@ static int ggml_cuda_try_gdn_cache_fusion(
         (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
-    // emit_mode==1 (ingredients) uses a different output layout (4*S_v-wide rows plus a
-    // trailing final-state block) that this matcher's shape checks below are not written for;
-    // today they happen to reject it anyway (4*S_v*H != S_v*S_v*H for any real head width), but
-    // make that an explicit invariant rather than relying on a shape coincidence.
-    if (ggml_get_op_params_i32(gdn, 1) != 0) {
-        return 0;
-    }
-
     const ggml_tensor * src_v     = gdn->src[2];
     const int64_t       S_v       = src_v->ne[0];
     const int64_t       H         = src_v->ne[1];
@@ -5186,6 +5178,47 @@ static int ggml_cuda_try_gdn_cache_fusion(
 
     fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
+
+    // rs_replay: the next 4 real nodes may store the k, v, g, beta inputs into the pending rows
+    if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1) {
+        int    j = node_idx + skip + 1;
+        int    skip_in = skip;
+        float * in_dst[4];
+        int64_t in_nb2[4];
+        int64_t in_nb3[4];
+        int i = 0;
+        for (; i < 4 && j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            const ggml_tensor * in = gdn->src[1 + i];
+            const ggml_tensor * d  = n->src[1];
+            // the cpy reads the whole input, directly or through a view of the same data
+            const ggml_tensor * s0 = n->src[0];
+            const bool whole_in = s0 == in || (s0 != nullptr && s0->data == in->data && ggml_are_same_shape(s0, in) &&
+                                               ggml_are_same_stride(s0, in));
+            if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || !whole_in ||
+                d->type != GGML_TYPE_F32 || d->data == nullptr || !ggml_are_same_shape(d, in) ||
+                d->nb[0] != sizeof(float) || d->nb[1] != d->ne[0]*sizeof(float) || d->nb[2] != d->ne[0]*d->ne[1]*sizeof(float)) {
+                break;
+            }
+            in_dst[i] = (float *) d->data;
+            in_nb2[i] = d->nb[2] / sizeof(float);
+            in_nb3[i] = d->nb[3] / sizeof(float);
+            skip_in   = j - node_idx;
+            ++i;
+        }
+        if (i == 4) {
+            for (int c = 0; c < 4; ++c) {
+                fused_state_cpy.in_dst[c] = in_dst[c];
+                fused_state_cpy.in_nb2[c] = in_nb2[c];
+                fused_state_cpy.in_nb3[c] = in_nb3[c];
+            }
+            skip = skip_in;
+        }
+    }
+
     return skip;
 }
 
@@ -8674,8 +8707,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            // emit_mode==0 (full snapshots) and emit_mode==1 (replay ingredients) both
-            // implemented; MUSA remains unsupported for either, per the TODO below.
             //TODO: enable once MUSA compiler is solved https://github.com/ggml-org/llama.cpp/pull/19504#issuecomment-4018634327
 #ifdef GGML_USE_MUSA
             return false;

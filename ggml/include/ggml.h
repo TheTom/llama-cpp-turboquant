@@ -2452,31 +2452,17 @@ extern "C" {
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
     //
-    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by K state
-    // snapshots, most-recent first (slot 0 = final state, slot s = state s tokens back). K == 1
-    // keeps only the final state; when n_tokens < K only slots 0..n_tokens-1 are written.
-    // when n_tokens > K only slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
-    // emit_mode selects what a snapshot slot holds:
-    //   0 (default) - a full recurrent state [S_v, S_v, H_v] per slot, as above.
-    //   1 (ingredients) - the small per-token (k, v, g, beta) that produced that step's state,
-    //     each broadcast/padded to width S_v, packed as 4 rows of [S_v, H_v] per slot (k, v, g,
-    //     beta in that order), followed by ONE extra full [S_v, S_v, H_v] block (same layout as
-    //     emit_mode == 0's slot 0) holding the true final state after all n_tokens -- a fixed
-    //     once-per-call cost, not scaled by K. Replaying the K ingredients through another call to
-    //     this op with K == 1, using the checkpoint state s tokens back as `state`, reconstructs
-    //     the same state as that trailing final-state block (or as slot 0 of the emit_mode == 0
-    //     output) -- at O(S_v) storage per retained step instead of O(S_v^2), since q is not
-    //     needed to reconstruct state (only to produce attention output, which the replay caller
-    //     is expected to discard). When n_tokens > K, ONE further extra full [S_v, S_v, H_v] block
-    //     follows the final-state block: the state after processing the first (n_tokens - K)
-    //     tokens, i.e. immediately before the K-token retained window starts -- also a fixed,
-    //     once-per-call cost. This lets a caller replaying a partial-accept rollback start from
-    //     "the state before the whole uncertain window" without a second op call to recompute it:
-    //     the recurrence already passes through that exact intermediate value on its way to the
-    //     final state, so capturing it here is free relative to a separate K=1 call over the same
-    //     prefix. Omitted (and not counted in the output size) when n_tokens <= K.
-    GGML_API struct ggml_tensor * ggml_gated_delta_net(
+    // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
+    // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
+    //   pend_k  : [S_k, H_k, n_pend, n_seqs]
+    //   pend_v  : [S_v, H_v, n_pend, n_seqs]
+    //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
+    //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
+    // the state output is the state after the replay if keep is true, else the final state.
+    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op when it is set
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
@@ -2484,8 +2470,25 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
-            int64_t               K,
-            int32_t               emit_mode);
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
+    // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
+    // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
+    // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               K),
+        "use ggml_gated_delta_net_ext instead");
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 -> butterfly -> sign2 -> normalize

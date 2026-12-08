@@ -431,8 +431,6 @@ llama_build_and_test(test-moe-cache-fit.cpp  LABEL "main behavior")
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
 llama_build_and_test(test-turbo-quant.c  LABEL "turbo")
 
-llama_build_and_test(test-gdn-ingredient-replay.cpp  LABEL "turbo")
-
 # compares the fork's conv-state rollback (restore a stored group) with upstream's
 # (replay the conv window), the measurement that decided the GDN replay design
 llama_build_and_test(test-gdn-conv-rollback-equivalence.cpp  LABEL "turbo")

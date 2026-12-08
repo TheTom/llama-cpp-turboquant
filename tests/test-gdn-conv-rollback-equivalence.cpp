@@ -2,10 +2,15 @@
  * Test: does the fork's conv-state rollback (restore a stored group) produce the same conv
  * state as upstream's conv-state rollback (replay the conv window through rep_cols)?
  *
- * This is the remaining measurement for the GDN replay design decision in the upstream sync.
+ * This is the measurement that decided the GDN replay design in the upstream sync
+ * (see docs/sync-decisions.md). The sync adopts upstream's design, so the fork's
+ * restore-based path is no longer in the tree; this test keeps the result of the
+ * measurement, so the equivalence can be re-checked if either mechanism changes.
  *
- * The GDN state reconstruction is already proven by test-gdn-ingredient-replay.cpp (it is
- * bit-exact: max_abs = 0). The conv state is the other half of the rolled-back state:
+ * The GDN state reconstruction was proven separately by the fork's
+ * tests/test-gdn-ingredient-replay.cpp (bit-exact: max_abs = 0), which the sync removed
+ * together with the mechanism it tested. The conv state is the other half of the
+ * rolled-back state:
  *
  *   fork    : the conv state keeps (1 + n_rs_seq) stored groups; a rollback of k tokens
  *             restores group k (build_conv_state_store writes the windows into the groups,
@@ -20,11 +25,7 @@
  *   replay  : the conv window after replaying the k pending tokens through the conv
  *
  * The conv state is the last n_conv-1 inputs of the token stream, so the two must agree
- * exactly if the mechanisms are equivalent.
- *
- * This is a model-level check of the two mechanisms' semantics, not of the llama.cpp graph
- * wiring (that needs a full model). It answers the question the sync decision hinges on:
- * does the fork's restore-based conv rollback lose anything relative to upstream's replay?
+ * exactly if the mechanisms are equivalent. The measured result: max_abs = 0.000e+00.
  */
 
 #include "ggml.h"

@@ -11681,39 +11681,30 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
-    // emit_mode: 0 = full state snapshots (default), 1 = per-token replay ingredients (k,v,g,beta).
-    const int64_t emit_mode = ggml_get_op_params_i32(dst, 1);
-    GGML_ASSERT(emit_mode == 0 || emit_mode == 1);
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
-    // ingredient mode always needs per-token capture (even at K==1, it captures the last
-    // token's ingredients rather than the K==1 "write straight to output" fast path below).
-    const bool use_scratch = (K > 1) || (emit_mode != 0);
+    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+    const ggml_tensor * src_pk    = dst->src[6];
+    const ggml_tensor * src_pv    = dst->src[7];
+    const ggml_tensor * src_pgb   = dst->src[8];
+    const ggml_tensor * src_n_rep = dst->src[9];
+    const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
+    const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
 
-    const int64_t per_thread = S_v + (use_scratch ? S_v * S_v : 0);
+    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
     const int ith = params->ith;
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
-    float * state_work  = use_scratch ? (delta + S_v) : nullptr;
+    float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
 
-    // output layout: [attn_scores | new_states (| final_state | ckpt_state), emit_mode==1 only]
-    // attn_scores: S_v * H * n_tokens * n_seqs                                  floats
-    // new_states (emit_mode==0): S_v * S_v * H * n_seqs * K                     floats
-    // new_states (emit_mode==1): 4   * S_v * H * n_seqs * K                     floats (k,v,g,beta rows)
-    // final_state (emit_mode==1 only): S_v * S_v * H * n_seqs                   floats (fixed, not scaled by K)
-    // ckpt_state (emit_mode==1 && n_tokens>K only): S_v * S_v * H * n_seqs      floats (state before
-    //   the K-token retained window starts -- free to capture, the recurrence already passes
-    //   through it; lets a caller reconstruct a rollback without a second op call over the prefix)
+    // output layout: [attn_scores | new_states]
+    // attn_scores: S_v * H * n_tokens * n_seqs    floats
+    // new_states:  S_v * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
-    const int64_t snap_rows_per_head  = (emit_mode == 0) ? S_v : 4;
-    const int64_t state_size_per_snap = snap_rows_per_head * S_v * H * n_seqs;
-    const bool    needs_ckpt          = (emit_mode == 1) && (n_tokens > K);
-    const int64_t t_ckpt              = n_tokens - K - 1; // token index whose post-step state to save
-    float * attn_out_base   = (float *)dst->data;
-    float * state_out_base  = (float *)dst->data + attn_score_elems;
-    float * final_state_out = state_out_base + K * state_size_per_snap; // emit_mode==1 only
-    float * ckpt_state_out  = final_state_out + S_v * S_v * H * n_seqs; // emit_mode==1 && needs_ckpt only
+    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
+    float * attn_out_base  = (float *)dst->data;
+    float * state_out_base = (float *)dst->data + attn_score_elems;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -11737,10 +11728,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
 
-        // For K=1 full-snapshot mode, write directly to the single output slot to avoid an
-        // extra memcpy at the end. Otherwise (K>1, or ingredient mode at any K) work in scratch
-        // and copy out per-token when the slot is in range.
-        float * s_out = use_scratch
+        // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
+        // For K>1, work in scratch and copy out per-token when the slot is in range.
+        float * s_out = (K > 1 || keep)
             ? state_work
             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
@@ -11748,6 +11738,48 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+
+        if (src_pk) {
+            const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+            GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
+
+            const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
+            const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
+            const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
+
+            for (int64_t t = 0; t < n_r; t++) {
+                const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
+                const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
+                const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
+                const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        delta[i] = expf(g_d[i]);
+                    }
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+                    }
+                } else {
+                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float sum = 0.0f;
+                    ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+                    delta[j] = (v_d[j] - sum) * beta_val;
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
+                }
+            }
+
+            // the committed state, the new tokens go on in the scratch
+            if (keep) {
+                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+            }
+        }
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
@@ -11797,54 +11829,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
             attn_data += S_v * H; // advance to next token
 
-            if (use_scratch) {
-                // emit_mode==0 keeps the established most-recent-first convention (slot 0 =
-                // final state), matched by the s_copy/rs_idx row-selection mechanism elsewhere.
-                // emit_mode==1 uses chronological order instead (slot 0 = oldest of the K
-                // retained tokens): ingredients are consumed only by this op's own replay call
-                // site, which needs a straight forward-order prefix, not a reversed one -- with
-                // this convention "replay the accepted (K - replay_len) ingredients" is exactly
-                // slots [0, K - replay_len), a single contiguous view, not a per-slot reversal.
-                const int64_t target_slot = (emit_mode == 0) ? (n_tokens - 1 - t) : (t - (n_tokens - K));
+            if (K > 1) {
+                const int64_t target_slot = n_tokens - 1 - t;
                 if (target_slot >= 0 && target_slot < K) {
-                    if (emit_mode == 0) {
-                        float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
-                                         (iv3 * H + iv1) * S_v * S_v;
-                        memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
-                    } else {
-                        // ingredients: k (already head-broadcast), v, g, beta -- each padded/
-                        // broadcast to width S_v, packed as 4 consecutive rows in that order.
-                        float * ingr_o = state_out_base + target_slot * state_size_per_snap +
-                                         (iv3 * H + iv1) * (4 * S_v);
-                        memcpy(ingr_o,           k_d, S_v * sizeof(float));
-                        memcpy(ingr_o + S_v,     v_d, S_v * sizeof(float));
-                        if (kda) {
-                            memcpy(ingr_o + 2 * S_v, g_d, S_v * sizeof(float));
-                        } else {
-                            for (int64_t i = 0; i < S_v; ++i) {
-                                ingr_o[2 * S_v + i] = g_d[0];
-                            }
-                        }
-                        for (int64_t i = 0; i < S_v; ++i) {
-                            ingr_o[3 * S_v + i] = beta_val;
-                        }
-                    }
+                    float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
+                                     (iv3 * H + iv1) * S_v * S_v;
+                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
                 }
             }
-
-            if (needs_ckpt && t == t_ckpt) {
-                // state immediately before the retained window starts -- captured inline as the
-                // recurrence passes through it, instead of a second op call over the prefix.
-                float * ckpt_o = ckpt_state_out + (iv3 * H + iv1) * S_v * S_v;
-                memcpy(ckpt_o, s_out, S_v * S_v * sizeof(float));
-            }
-        }
-
-        // emit_mode==1: also write the true final state (s_out holds it, since s_out was
-        // updated in place through the whole token loop) -- fixed cost, not scaled by K.
-        if (emit_mode == 1) {
-            float * final_o = final_state_out + (iv3 * H + iv1) * S_v * S_v;
-            memcpy(final_o, s_out, S_v * S_v * sizeof(float));
         }
     }
 }
