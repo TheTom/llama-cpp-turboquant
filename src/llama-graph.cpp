@@ -2574,7 +2574,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids) {
         ggml_tensor * up     = nullptr;
         ggml_tensor * experts = nullptr;
 
@@ -2717,16 +2717,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // Direct path by default (CUDA-first). Metal-only L2 rescale when needed
         // (see llm_sched_needs_moe_f16_act_guard). Mathematically identity on Metal;
         // keeps f16 MUL_MAT_ID acts under 65504.
-        ggml_tensor * experts;
         if (llm_sched_needs_moe_f16_act_guard(sched)) {
             const float f16_safe = 32768.0f; // stay well under the f16 max of 65504
             ggml_tensor * col_l2 = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur))); // [1, n_expert_used, n_tokens]
             col_l2 = ggml_clamp(ctx0, col_l2, 1e-8f, 1e30f); // guard empty columns against div-by-zero
             ggml_tensor * cur_s = ggml_div(ctx0, ggml_scale(ctx0, cur, f16_safe), col_l2);
-            experts = build_lora_mm_id(down_exps, cur_s, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur_s, ids); // [n_embd, n_expert_used, n_tokens]
             experts = ggml_scale(ctx0, ggml_mul(ctx0, experts, col_l2), 1.0f/f16_safe);
         } else {
-            experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur, ids); // [n_embd, n_expert_used, n_tokens]
         }
         cb(experts, "ffn_moe_down", il);
 
@@ -2737,7 +2736,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = build_experts(cur, selected_experts, nullptr, true);
+    ggml_tensor * experts = build_experts(cur, selected_experts);
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
