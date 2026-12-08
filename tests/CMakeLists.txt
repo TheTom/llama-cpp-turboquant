@@ -433,6 +433,10 @@ llama_build_and_test(test-turbo-quant.c  LABEL "turbo")
 
 llama_build_and_test(test-gdn-ingredient-replay.cpp  LABEL "turbo")
 
+# compares the fork's conv-state rollback (restore a stored group) with upstream's
+# (replay the conv window), the measurement that decided the GDN replay design
+llama_build_and_test(test-gdn-conv-rollback-equivalence.cpp  LABEL "turbo")
+
 # needs a recurrent or hybrid model, so it is built but not registered as a ctest case
 llama_build(test-recurrent-state-rollback.cpp)
 
