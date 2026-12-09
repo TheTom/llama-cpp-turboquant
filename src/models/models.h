@@ -1732,7 +1732,7 @@ struct llama_model_dflash : public llama_model_base {
     // graph helpers shared by the backbones
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
-    static std::pair<ggml_tensor *, ggml_tensor *> get_lm_head(const llm_graph_context & g, const llama_model & model);
+    static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
 
     // per-aux-feature RMSNorm for Laguna drafters: norm each captured feature and
     // scale it with the stacked per-aux weights

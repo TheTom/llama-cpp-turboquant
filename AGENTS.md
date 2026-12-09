@@ -94,6 +94,7 @@ Use the narrowest set of gates that covers the change, with CPU as the numeric r
 | Metal kernels (`ggml/src/ggml-metal/kernels/`)              | `[[host_name]]` instantiations present, then `test-backend-ops` with the Metal backend |
 | Vulkan shaders (`ggml/src/ggml-vulkan/`)                    | SET_ROWS pipeline registration incl. TURBO2_0/3_0/4_0, then `test-backend-ops` with the Vulkan backend |
 | Cache/graph wiring (`src/llama-kv-cache.cpp`, `src/llama-graph.cpp`) | `test-backend-ops`, `llama-bench -ctk/-ctv turboN`, and `llama-perplexity --kl-divergence` against a saved baseline run (usually `f16`): the first two only exercise the kernels, only the KL run compares token probabilities |
+| ConvRot weights (`Q8_CR`/`Q5_CR`/`Q6_CR`) on CUDA/HIP | `llama-quantize <f16-model> <out.gguf> Q8_CR` and then `llama-perplexity` on the CR model with `-ngl 99` and with `-ngl 0`: the two runs must agree. `test-backend-ops` has no CR cases, so without this the CUDA CR path can break silently |
 | Docs/README only                                            | no tests |
 
 A change touching several backends requires the checks for all of them, not just the one being developed on.
