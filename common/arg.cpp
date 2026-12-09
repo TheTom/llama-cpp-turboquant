@@ -305,13 +305,29 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_TURBO6_0,
 };
 
-static ggml_type kv_cache_type_from_str(const std::string & s) {
+ggml_type common_parse_kv_cache_type(const std::string & s) {
     for (const auto & type : kv_cache_types) {
         if (ggml_type_name(type) == s) {
             return type;
         }
     }
-    throw std::runtime_error("Unsupported cache type: " + s);
+    // the TurboQuant KV cache types are also accepted without the "_0" suffix
+    for (const auto & type : kv_cache_types) {
+        const std::string name = ggml_type_name(type);
+        if (name.rfind("turbo", 0) == 0 && name.size() > 2 && name.compare(name.size() - 2, 2, "_0") == 0 &&
+                name.compare(0, name.size() - 2, s) == 0) {
+            return type;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+static ggml_type kv_cache_type_from_str(const std::string & s) {
+    const ggml_type type = common_parse_kv_cache_type(s);
+    if (type == GGML_TYPE_COUNT) {
+        throw std::runtime_error("Unsupported cache type: " + s);
+    }
+    return type;
 }
 
 static std::string get_all_kv_cache_types() {
@@ -2283,6 +2299,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "BNF-like grammar to constrain generations (see samples in grammars/ dir)",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, value};
+            params.sampling.json_schema.clear();
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2290,6 +2307,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "file to read grammar from",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, read_file(value)};
+            params.sampling.json_schema.clear();
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2297,6 +2315,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "JSON schema to constrain generations (https://json-schema.org/), e.g. `{\"type\": \"object\"}` for any JSON object",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, json_schema_to_grammar(json::parse(value))};
+            params.sampling.json_schema = value;
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2314,6 +2333,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 std::back_inserter(schema)
             );
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, json_schema_to_grammar(json::parse(schema))};
+            params.sampling.json_schema = schema;
         }
     ).set_sampling());
     add_opt(common_arg(
