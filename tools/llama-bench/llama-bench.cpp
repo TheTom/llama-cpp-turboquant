@@ -594,6 +594,23 @@ static void print_usage(int /* argc */, char ** argv) {
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
 }
 
+// The fork's bench parser also accepted the TurboQuant weight type names. They
+// are not valid KV cache types, so the runtime rejects them, but the parser
+// still takes them so the error comes from the cache instead of the CLI.
+static ggml_type parse_cache_type(const std::string & s) {
+    const ggml_type type = common_parse_kv_cache_type(s);
+    if (type != GGML_TYPE_COUNT) {
+        return type;
+    }
+    if (s == "tq3_1s") {
+        return GGML_TYPE_TQ3_1S;
+    }
+    if (s == "tq4_1s") {
+        return GGML_TYPE_TQ4_1S;
+    }
+    return GGML_TYPE_COUNT;
+}
+
 static cmd_params parse_cmd_params(int argc, char ** argv) {
     cmd_params        params;
     std::string       arg;
@@ -728,7 +745,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = common_parse_kv_cache_type(t);
+                    ggml_type gt = parse_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -748,7 +765,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = common_parse_kv_cache_type(t);
+                    ggml_type gt = parse_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;

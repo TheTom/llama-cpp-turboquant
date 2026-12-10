@@ -81,7 +81,7 @@ Any combination of `f32`/`f16`/`bf16`/`q8_0`/`q4_0`/`q4_1`/`iq4_nl`/`q5_0`/`q5_1
 - `test-turbo-quant` - turbo3 basis MSE=0/Cosine=1.0, turbo4 Cosine=0.9956
 - `test-quantize-fns` - includes TQ3_1S/TQ4_1S and rotated-domain buffer sizing
 - `test-backend-ops` - full sweep on the backend under test; CPU is the numeric reference and is skipped as a backend under test unless `-b CPU` is passed; rejects 0/0 as FAIL
-- `llama-bench` with `-ctk/-ctv turboN`; type parser accepts `tq3_1s`/`tq4_1s`
+- `llama-bench` with `-ctk/-ctv turboN`; the bench type parser accepts `tq3_1s`/`tq4_1s` too, but the runtime rejects them as KV cache types (they are weight types)
 
 ### Validation by change type
 
@@ -116,11 +116,13 @@ Coverage limits (each caused a real miss):
 - The generic SET_ROWS sweep has a view variant with `r/2` rows. At r=1 that is 0 rows: the case writes nothing and passes for every type in `all_types`, including TQ4_1S.
 - The MUL_MAT_ID sweep used n=16 only, and the mat-vec decode path is selected only when `src2->ne[1] <= 8` (`ggml_vk_use_mul_mat_vec_id`). n=16 exercises mul_mm_id only; MoE decode was never touched. The n=1 cases and the DSv4-shaped sweep (commit 637300387, PR #269) now cover both sides of that threshold.
 - The harness initializer wrote quantized tensors with one packed `ggml_backend_tensor_set`, which copies `size` bytes contiguously and never strides by `nb[1]`. For a strided view (the `k_v > k` MUL_MAT cases view `k` rows of a `k_v`-row base) the data landed at `i*row_size` instead of `i*nb[1]` and the last rows were never written; the CPU reference read the stale tail and produced NaN, which presented as the CUDA backend failing because CPU is the reference and is skipped as a backend under test. Fixed by row-by-row init for non-contiguous tensors (issue #268, PR #276). The TQ4_1S `k_v=1600` case now passes: the CUDA NaN #276 observed no longer occurs because PR #277 gates the fused TQ mul_mat paths on contiguous `src1`/`dst`, routing this view to the stride-aware fallback.
+- A backend can rewrite a tensor's type when it uploads the data: CUDA converts `TQ4_1S` to `q8_0` at load. A view created before the upload keeps the old strides and then reads garbage. The harness detects this and reports the case as not supported instead of comparing NaN against NaN.
 
 A green run means the cases that ran passed, not that your change was exercised. Check that your cases actually ran:
 
-- `-o` filters on the op name from `ggml_op_desc` (e.g. SET_ROWS). The dedicated turbo write tests have their own names (SET_ROWS_TURBO3, SET_ROWS_TURBO4, SET_ROWS_TQ4_1S); filter with those, or they never run.
+- `-o` filters on the op name from `ggml_op_desc` (e.g. SET_ROWS). The dedicated turbo write tests have their own names (SET_ROWS_TURBO3, SET_ROWS_TURBO4, SET_ROWS_TURBO5, SET_ROWS_TURBO6, SET_ROWS_TQ4_1S); filter with those, or they never run.
 - Watch for `not supported [backend]` lines and `0/0 tests passed`.
+- `SET_ROWS_TQ4_1S` runs on CPU only: TQ4_1S is a weight type, and the CUDA/HIP `SET_ROWS` support list does not include it. Filter it with `-b CPU`. The turbo KV types (`SET_ROWS_TURBO3/4/5/6`) run on both CPU and CUDA/HIP.
 
 ### Git workflow
 
