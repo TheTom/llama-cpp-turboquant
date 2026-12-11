@@ -418,6 +418,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                     centroids[byt & 0xFu] * d,
                     centroids[(byt >> 4u) & 0xFu] * d);
             }
+            }
 #elif defined(DATA_A_F8_E4M3)
 #if LOAD_VEC_A == 4
             if (ALIGNED != 0) {

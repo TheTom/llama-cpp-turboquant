@@ -17733,8 +17733,18 @@ VkDevice ggml_backend_vk_get_device_handle(ggml_backend_t backend) {
     return (VkDevice)ctx->device->device;
 }
 
-VkQueue ggml_backend_vk_get_queue_handle(ggml_backend_t backend) {
+VkBuffer ggml_backend_vk_get_iq_grid_buffer(ggml_backend_t backend) {
     if (!ggml_backend_is_vk(backend)) {
+        return VK_NULL_HANDLE;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (!ctx->device || !ctx->device->iq_grid_buf) {
+        return VK_NULL_HANDLE;
+    }
+    return ctx->device->iq_grid_buf->buffer;
+}
+
+VkQueue ggml_backend_vk_get_queue_handle(ggml_backend_t backend) {    if (!ggml_backend_is_vk(backend)) {
         return VK_NULL_HANDLE;
     }
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
