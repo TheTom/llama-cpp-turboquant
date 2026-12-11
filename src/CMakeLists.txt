@@ -37,6 +37,8 @@ set(LLAMA_CORE_SOURCES
     llama-mmap.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
+    llama-moe-cache.cpp
+    llama-moe-cache-backend.cpp
     llama-model.cpp
     llama-quant.cpp
     llama-sampler.cpp

@@ -1176,6 +1176,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
     { COMMON_DECISION_TYPE_MINICPM_OCR_JEV, "openbmb-minicpm-ocr-jev" },
     { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
     { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
+    { COMMON_DECISION_TYPE_CLEF_OMNI,      "cloudflare-clef-omni" },
     // for future models, ALWAYS add org name prefix to avoid name collisions, e.g. "orgname-modelname"
 };
 
@@ -1291,7 +1292,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
-            moe_cache_fit ? &params.moe_cache : nullptr,
+            // the llama-layer MoE cache and the backend-layer one are mutually
+            // exclusive, so the fit must not plan for the backend-layer one
+            params.moe_cache_size > 0 ? nullptr : (moe_cache_fit ? &params.moe_cache : nullptr),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
             has_draft || spec_mtp ? &extra : nullptr,
@@ -1324,7 +1327,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // proves does not hold once the draft model is loaded next to the main one
     common_fit_apply(params, mparams, cparams, /* moe_cache_fit = */ true);
 
-    if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
+    if (params.moe_cache_size > 0) {
+        // the llama-layer MoE cache is enabled, the backend-layer one is off
+        params.moe_cache.mode = COMMON_MOE_CACHE_MODE_OFF;
+        params.moe_cache.fit_selected = false;
+        COM_INF("%s", "MoE cache: the llama-layer cache is enabled, the backend-layer cache is off\n");
+    } else if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
         const char * mode = params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF ? "off" :
             params.moe_cache.mode == COMMON_MOE_CACHE_MODE_AUTO ? "auto" :
             params.moe_cache.mode == COMMON_MOE_CACHE_MODE_SOFT ? "soft" : "on";
@@ -1356,6 +1364,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     const auto decision_type = common_get_decision_type(model);
     // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
         decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
@@ -1845,7 +1854,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
     cparams.kv_stream_arena_mib = params.kv_stream_arena_mib;
 
-    if (params.moe_cache.mode_explicit) {
+    if (params.moe_cache_size > 0) {
+        // the llama-layer MoE cache is enabled, the backend-layer one is off
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+    } else if (params.moe_cache.mode_explicit) {
         switch (params.moe_cache.mode) {
             case COMMON_MOE_CACHE_MODE_OFF:
                 cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
@@ -1860,6 +1872,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         }
     }
     cparams.moe_cache_budget_mib = params.moe_cache.budget_mib;
+
+    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     return cparams;
 }
@@ -2444,11 +2459,11 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
             GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);
         }
-        if (t.decision_order != 0) {
-            llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
+        if (t.span != 0 && !(llama_batch_ext_set_pool_span(res, idx, t.span) && llama_batch_ext_set_pool_span_type(res, t.span, (llama_pool_span_type) t.span_type))) {
+            GGML_ABORT("%s: failed to set the span of the entry at index %d\n", __func__, i);
         }
-        if (t.decision_group != 0 && !llama_batch_ext_set_decision_group(res, idx, t.decision_group)) {
-            GGML_ABORT("%s: failed to set the decision group of the entry at index %d\n", __func__, i);
+        if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
+            GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
         }
     }
 

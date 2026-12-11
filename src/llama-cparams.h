@@ -58,6 +58,8 @@ struct llama_cparams {
 
     enum llama_moe_cache_mode moe_cache_mode;
     size_t moe_cache_budget_mib;
+    size_t moe_cache_size;
+    float  moe_cache_cpu_share;
 
     bool mtp_chain;               // DECODER_MTP: chain rows in-graph from the first row's inputs
 

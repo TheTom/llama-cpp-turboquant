@@ -929,6 +929,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    // The two MoE expert caches are mutually exclusive: the backend-layer cache
+    // (--moe-cache) keeps the experts in host memory and dispatches the hits to the
+    // GPU, the llama-layer cache (--moe-cache-mib) copies the experts into a device
+    // buffer. Requesting both is an error, the explicit one wins over the default.
+    if (params.moe_cache.mode_explicit && params.moe_cache_size > 0) {
+        throw std::invalid_argument("error: --moe-cache and --moe-cache-mib are mutually exclusive, pick one\n");
+    }
+    if (params.moe_cache_size > 0) {
+        params.moe_cache.mode = COMMON_MOE_CACHE_MODE_OFF;
+        params.moe_cache.fit_selected = false;
+        LOG_INF("%s: the llama-layer MoE cache is enabled, the backend-layer cache is off\n", __func__);
+    } else if (params.moe_cache.mode_explicit) {
+        params.moe_cache_cpu_share = 0.0f;
+    }
+
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
         LOG_INF("explicit MoE cache mode disables weight repacking\n");
         params.no_extra_bufts = true;
@@ -2809,6 +2824,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    add_opt(common_arg(
+        {"--moe-cache-mib"}, "N",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-cpu-share"}, "F",
+        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
+        [](common_params & params, const std::string & value) {
+            const float share = std::stof(value);
+            if (share < 0.0f || share > 1.0f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_cpu_share = share;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache"}, "MODE",
         "adaptively cache the hottest CPU-resident MoE experts in spare VRAM "
