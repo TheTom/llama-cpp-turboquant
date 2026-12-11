@@ -1677,6 +1677,8 @@ static bool ggml_metal_fa_turbo_head_size_supported(int64_t dk, int64_t dv, bool
     }
 
     return false;
+}
+
 static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
     if (tsrc == GGML_TYPE_F8_E4M3) {
         return tdst == GGML_TYPE_F8_E4M3 ||
