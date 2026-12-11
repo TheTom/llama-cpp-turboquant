@@ -6,7 +6,11 @@ import os
 HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
 
 # DKQ -> DV override for asymmetric head dims.
-HEAD_SIZES_V_OVERRIDE = {576: 512, 320: 256, 192: 128}
+HEAD_SIZES_V_OVERRIDE = {576: 512, 320: 256, 192: 128, 640: 512}
+
+# Head sizes that only the tile path has a config for. The padded turbo KV cache for
+# GLM-4.7 Flash has a head dim of 640; the MMA path has no config for it.
+HEAD_SIZES_KQ_TILE_ONLY = [640]
 
 TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3"]
 
@@ -76,7 +80,7 @@ for filename in glob("*.cu"):
 
 for type_k in TYPES_KV_TILE_MMA:
     for type_v in TYPES_KV_TILE_MMA:
-        for head_size_kq in HEAD_SIZES_KQ:
+        for head_size_kq in HEAD_SIZES_KQ + HEAD_SIZES_KQ_TILE_ONLY:
             head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
             with open(f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-dkq{head_size_kq}-dv{head_size_v}.cu", "w") as f:
                 f.write(SOURCE_FATTN_TILE.format(
