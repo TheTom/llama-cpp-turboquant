@@ -18,3 +18,12 @@ void ggml_cuda_moe_build_sorted_ids(
     int32_t * tokens_per_expert_dev,
     int32_t * scratch_offsets, int32_t * scratch_fill,
     cudaStream_t stream);
+
+// Point the skipped slots (id -1) at the zero row that follows the sorted rows.
+// ggml_cuda_moe_build_sorted_ids leaves them untouched, since a skipped slot has no
+// expert to sort into. ne_sorted is the number of sorted rows, the zero row index.
+void ggml_cuda_moe_mark_skipped_ids(
+    const void * ids, int ne12, int n_expert_used,
+    size_t ids_nb0, size_t ids_nb1,
+    int32_t * ids_from_sorted, int ne_sorted,
+    cudaStream_t stream);

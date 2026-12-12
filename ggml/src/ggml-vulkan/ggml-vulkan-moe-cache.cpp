@@ -27,6 +27,8 @@
 
 #include "ggml-vulkan.h"
 
+#include "ggml-vulkan-types.h"
+
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -129,6 +131,9 @@ struct moe_cache_vulkan_device : public moe_cache_device {
     ggml_backend_t vk_backend = nullptr;
     uint32_t vk_queue_family = 0;
     VkCommandPool vk_cmd_pool = VK_NULL_HANDLE;
+
+    // the packed IQ grid tables of the backend, bound for the IQ weight types
+    VkBuffer iq_grid_buf = VK_NULL_HANDLE;
 
     // true when a large-enough DEVICE_LOCAL|HOST_VISIBLE heap exists (real UMA).
     // Small CPU-visible apertures on discrete GPUs must not set this.
@@ -502,22 +507,27 @@ static VkPipeline vk_moe_pipeline_create(moe_cache_vulkan_device & dev,
 }
 
 static bool vk_load_pipelines(moe_cache_vulkan_device & dev) {
-    // descriptor set layout: 4 storage buffers + 1 uniform buffer
-    VkDescriptorSetLayoutBinding bindings[5] = {};
+    // descriptor set layout: 5 storage buffers + 1 uniform buffer
+    // binding IQ_GRID_BINDING is the packed IQ grid buffer, see types.glsl
+    VkDescriptorSetLayoutBinding bindings[6] = {};
     for (int i = 0; i < 4; i++) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    bindings[4].binding = 4;
-    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[4].binding = IQ_GRID_BINDING;
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[4].descriptorCount = 1;
     bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[5].binding = 4;
+    bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[5].descriptorCount = 1;
+    bindings[5].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dslci = {};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 5;
+    dslci.bindingCount = 6;
     dslci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(dev.vk_device, &dslci, nullptr, &dev.ds_layout) != VK_SUCCESS) {
         return false;
@@ -564,7 +574,7 @@ static bool vk_load_pipelines(moe_cache_vulkan_device & dev) {
 
     VkDescriptorPoolSize pool_sizes[2] = {};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = 4 * 4;
+    pool_sizes[0].descriptorCount = 5 * 4;
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     pool_sizes[1].descriptorCount = 4;
 
@@ -901,6 +911,7 @@ static void * vk_moe_session_create(void * const * backends, int n_backends,
         dev->vk_device = vk_device;
         dev->vk_queue = vk_queue;
         dev->vk_backend = vk_backend;
+        dev->iq_grid_buf = ggml_backend_vk_get_iq_grid_buffer(vk_backend);
         dev->vk_physical = vk_physical;
         dev->vk_queue_family = queue_family;
 
@@ -1543,8 +1554,10 @@ static int vk_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_out
     VkDescriptorBufferInfo act_info  = {dev.act_buf.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo out_info  = {dev.out_buf.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo params_info = {dev.params_buf.buffer, 0, 6 * sizeof(int64_t)};
+    // the packed IQ grid tables, written once by the backend and never changed
+    VkDescriptorBufferInfo iq_grid_info = {dev.iq_grid_buf, 0, VK_WHOLE_SIZE};
 
-    VkWriteDescriptorSet writes[5] = {};
+    VkWriteDescriptorSet writes[6] = {};
     for (int i = 0; i < 4; i++) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = dev.ds;
@@ -1558,11 +1571,17 @@ static int vk_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_out
     writes[3].pBufferInfo = &out_info;
     writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[4].dstSet = dev.ds;
-    writes[4].dstBinding = 4;
+    writes[4].dstBinding = IQ_GRID_BINDING;
     writes[4].descriptorCount = 1;
-    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    writes[4].pBufferInfo = &params_info;
-    vkUpdateDescriptorSets(dev.vk_device, 5, writes, 0, nullptr);
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[4].pBufferInfo = &iq_grid_info;
+    writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[5].dstSet = dev.ds;
+    writes[5].dstBinding = 4;
+    writes[5].descriptorCount = 1;
+    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[5].pBufferInfo = &params_info;
+    vkUpdateDescriptorSets(dev.vk_device, 6, writes, 0, nullptr);
 
     const uint32_t total_threads = (uint32_t)n_hits * (uint32_t)n_out;
     const uint32_t n_groups = (total_threads + 255) / 256;
