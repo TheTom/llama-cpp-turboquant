@@ -843,8 +843,31 @@ static void common_params_fit_impl(
     if (!tensor_buft_overrides) {
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
-    if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
-        throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
+
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+
+    // The user's own tensor buffer overrides come first, the fit's overflow
+    // overrides are appended after them. The fit used to refuse to run at
+    // all when the user had set any, which silently disabled it: the
+    // refusal is caught as a warning and the pre-fit parameters are
+    // restored, so the model loads with everything on the device.
+    //
+    // That matters for the qwen4 arch, which needs
+    // "-ot per_layer_token_embd=CPU" to keep the 10.7 GiB PLE n-gram table
+    // in host RAM. With the fit disabled by that override, the 35B-A3B
+    // model loads with its whole trunk on the card, the card goes to
+    // 99.7% and the compute buffer has nowhere to go.
+    size_t n_user_tbo = 0;
+    if (mparams->tensor_buft_overrides) {
+        while (mparams->tensor_buft_overrides[n_user_tbo].pattern != nullptr) {
+            n_user_tbo++;
+            if (n_user_tbo + 1 >= ntbo) {
+                throw common_params_fit_exception("not enough tensor buffer override slots for the user's overrides, abort");
+            }
+        }
+        for (size_t i = 0; i < n_user_tbo; i++) {
+            tensor_buft_overrides[i] = mparams->tensor_buft_overrides[i];
+        }
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -904,8 +927,6 @@ static void common_params_fit_impl(
         }
     };
 
-    const size_t ntbo = llama_max_tensor_buft_overrides();
-
     // utility function to set n_gpu_layers and tensor_split
     auto set_ngl_tensor_split_tbo = [&](
             const std::vector<ngl_t> & ngl_per_device,
@@ -937,7 +958,7 @@ static void common_params_fit_impl(
 
         mparams.tensor_split = tensor_split;
 
-        size_t itbo = 0;
+        size_t itbo = n_user_tbo;
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
@@ -1016,8 +1037,9 @@ static void common_params_fit_impl(
             }
         }
         candidate.tensor_split = split;
-        overrides[0] = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
-        overrides[1] = {nullptr, nullptr};
+        // after the user's own overrides, so they stay in effect for the probe
+        overrides[n_user_tbo]     = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
+        overrides[n_user_tbo + 1] = {nullptr, nullptr};
         candidate.tensor_buft_overrides = overrides;
         candidate.use_extra_bufts = false;
     };
@@ -1059,8 +1081,9 @@ static void common_params_fit_impl(
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[0] = {pattern_moe_all.c_str(), cpu_buft};
-        tensor_buft_overrides[1] = {nullptr, nullptr};
+        // after the user's own overrides, so they stay in effect for the probe
+        tensor_buft_overrides[n_user_tbo]     = {pattern_moe_all.c_str(), cpu_buft};
+        tensor_buft_overrides[n_user_tbo + 1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
@@ -1429,13 +1452,14 @@ static void common_params_fit_impl(
                     candidate.tensor_split = candidate_split.data();
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
+                    // after the user's own overrides, so they stay in effect
                     pattern_strings.clear();
                     int n_overrides = 0;
-                    for (int i = 0; i < mid && n_overrides < (int)ntbo - 1; i++) {
+                    for (int i = 0; i < mid && n_overrides + (int)n_user_tbo < (int)ntbo - 1; i++) {
                         pattern_strings.push_back(llm_ffn_exps_block_regex(order[i]));
-                        candidate_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
+                        candidate_overrides[n_user_tbo + n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
-                    candidate_overrides[n_overrides] = {nullptr, nullptr};
+                    candidate_overrides[n_user_tbo + n_overrides] = {nullptr, nullptr};
                     candidate.tensor_buft_overrides = candidate_overrides.data();
                     candidate.use_extra_bufts = false;
 
@@ -1489,13 +1513,14 @@ static void common_params_fit_impl(
                     mparams->tensor_split = tensor_split;
 
                     // Generate final per-layer overrides
+                    // after the user's own overrides, so they stay in effect
                     pattern_strings.clear();
                     int n_overrides = 0;
-                    for (int i = 0; i < best_n_evict && n_overrides < (int)ntbo - 1; i++) {
+                    for (int i = 0; i < best_n_evict && n_overrides + (int)n_user_tbo < (int)ntbo - 1; i++) {
                         pattern_strings.push_back(llm_ffn_exps_block_regex(order[i]));
-                        tensor_buft_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
+                        tensor_buft_overrides[n_user_tbo + n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
-                    tensor_buft_overrides[n_overrides] = {nullptr, nullptr};
+                    tensor_buft_overrides[n_user_tbo + n_overrides] = {nullptr, nullptr};
                     mparams->tensor_buft_overrides = tensor_buft_overrides;
                     mparams->use_extra_bufts = false;
                     moe_cache->fit_selected = true;
