@@ -1037,7 +1037,10 @@ static void common_params_fit_impl(
             }
         }
         candidate.tensor_split = split;
-        // after the user's own overrides, so they stay in effect for the probe
+        // the user's own overrides come first, the fit's after them
+        for (size_t i = 0; i < n_user_tbo; i++) {
+            overrides[i] = tensor_buft_overrides[i];
+        }
         overrides[n_user_tbo]     = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
         overrides[n_user_tbo + 1] = {nullptr, nullptr};
         candidate.tensor_buft_overrides = overrides;
@@ -1104,8 +1107,8 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
-        // reset
-        tensor_buft_overrides[0] = {nullptr, nullptr};
+        // reset the fit's own override, the user's ones stay in effect
+        tensor_buft_overrides[n_user_tbo] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
     }
 
