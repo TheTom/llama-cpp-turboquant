@@ -10,16 +10,22 @@ TurboQuant compresses the KV cache far beyond the standard `q8_0` by applying a 
 
 The eleven fork-only GGML types (registered in `ggml/include/ggml.h`):
 
+The type IDs are the upstream ones where upstream has a type: the persisted
+upstream IDs keep their values and only the runtime-only fork types move. So
+`F8_E4M3=43`, `TURBO2_0=44`, `TQ3_1S=45`, `TQ4_1S=46`, `TURBO3_0=47`,
+`Q8_CR=48`, `Q5_CR=49`, `Q6_CR=50`, `TURBO4_0=51`, `TURBO5_0=52`,
+`TQ3_4S=53`, `TURBO6_0=54`.
+
 | Type   | Enum                       | Purpose                             | Size         | Backends            |
 |--------|----------------------------|-------------------------------------|--------------|---------------------|
-| turbo2 | `GGML_TYPE_TURBO2_0` (43)  | KV cache only                       | 2.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
-| turbo3 | `GGML_TYPE_TURBO3_0` (44)  | KV cache only                       | 3.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
-| turbo4 | `GGML_TYPE_TURBO4_0` (47)  | KV cache only                       | 4.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
-| turbo5 | `GGML_TYPE_TURBO5_0` (51)  | KV cache only                       | 5.125 bits   | CPU, CUDA/HIP       |
-| turbo6 | `GGML_TYPE_TURBO6_0` (52)  | KV cache only                       | 6.125 bits   | CPU, CUDA/HIP       |
+| turbo2 | `GGML_TYPE_TURBO2_0` (44)  | KV cache only                       | 2.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
+| turbo3 | `GGML_TYPE_TURBO3_0` (47)  | KV cache only                       | 3.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
+| turbo4 | `GGML_TYPE_TURBO4_0` (51)  | KV cache only                       | 4.125 bits   | CPU, CUDA/HIP, Metal, Vulkan, SYCL |
+| turbo5 | `GGML_TYPE_TURBO5_0` (52)  | KV cache only                       | 5.125 bits   | CPU, CUDA/HIP       |
+| turbo6 | `GGML_TYPE_TURBO6_0` (54)  | KV cache only                       | 6.125 bits   | CPU, CUDA/HIP       |
 | TQ3_1S | `GGML_TYPE_TQ3_1S` (45)    | model weights, WHT-rotated Lloyd-Max| 4.00 bits, block 32 | CPU, CUDA/HIP, Metal, Vulkan |
 | TQ4_1S | `GGML_TYPE_TQ4_1S` (46)    | model weights, WHT-rotated Lloyd-Max| 5.00 bits, block 32 | CPU, CUDA/HIP, Metal, Vulkan |
-| TQ3_4S | `GGML_TYPE_TQ3_4S` (53)    | model weights, TQ3_1S with 6-bit super-block scales | 3.50 bits, block 128 | CPU, CUDA/HIP |
+| TQ3_4S | `GGML_TYPE_TQ3_4S` (53)   | model weights, TQ3_1S with 6-bit super-block scales | 3.50 bits, block 128 | CPU, CUDA/HIP |
 | Q8_CR  | `GGML_TYPE_Q8_CR` (48)     | model weights, ConvRot              | 8.5 bits, group 256 | CPU, CUDA/HIP, Metal |
 | Q5_CR  | `GGML_TYPE_Q5_CR` (49)     | model weights, ConvRot              | 5.5 bits, group 256 | CPU, CUDA/HIP, Metal |
 | Q6_CR  | `GGML_TYPE_Q6_CR` (50)     | model weights, ConvRot              | 6.5625 bits, group 256 | CPU, CUDA/HIP, Metal |
@@ -36,7 +42,10 @@ Turbo cache types are runtime-only, never stored in GGUF. TQ3_1S/TQ4_1S/TQ3_4S a
 - `src/llama-graph.cpp` - inverse-WHT post-processing (FA and non-FA paths)
 - `ggml/src/ggml-cuda/mmvq-tq.cu` - native TQ dp4a kernels (only reached with `GGML_TQ_NATIVE=1`; by default `TQ4_1S` is converted to `q8_0` at load in `ggml-cuda.cu`)
 - `ggml/src/ggml-vulkan/` - turbo FA, SET_ROWS, dequant shaders
-- `ggml/src/ggml-metal/ggml-metal.metal` - TurboFlash kernels
+- `ggml/src/ggml-metal/kernels/turbo.metal` - TurboFlash and TurboQuant WHT kernels
+- `ggml/src/ggml-metal/kernels/fa_turbo.metal` - turbo flash attention kernels
+- `ggml/src/ggml-metal/kernels/tq.h` - TQ3_1S / TQ4_1S dequantize helpers
+- `ggml/src/ggml-metal/kernels/moe_cache.metal` - MoE expert cache matvec kernels
 - `docs/KV-cache-quantization.md` - usage doc (read before touching cache types; source of truth for the environment knobs)
 
 ### Usage
@@ -72,7 +81,7 @@ Any combination of `f32`/`f16`/`bf16`/`q8_0`/`q4_0`/`q4_1`/`iq4_nl`/`q5_0`/`q5_1
 - `test-turbo-quant` - turbo3 basis MSE=0/Cosine=1.0, turbo4 Cosine=0.9956
 - `test-quantize-fns` - includes TQ3_1S/TQ4_1S and rotated-domain buffer sizing
 - `test-backend-ops` - full sweep on the backend under test; CPU is the numeric reference and is skipped as a backend under test unless `-b CPU` is passed; rejects 0/0 as FAIL
-- `llama-bench` with `-ctk/-ctv turboN`; type parser accepts `tq3_1s`/`tq4_1s`
+- `llama-bench` with `-ctk/-ctv turboN`; the bench type parser accepts `tq3_1s`/`tq4_1s` too, but the runtime rejects them as KV cache types (they are weight types)
 
 ### Validation by change type
 
@@ -82,9 +91,10 @@ Use the narrowest set of gates that covers the change, with CPU as the numeric r
 |-------------------------------------------------------------|-----------------|
 | Codec `ggml/src/ggml-turbo-quant.c`                         | `test-turbo-quant` and `test-quantize-fns`, the two suites that execute the CPU codec directly |
 | TQ/Turbo CUDA kernels (`ggml/src/ggml-cuda/`, `mmvq-tq.cu`) | `test-backend-ops` `-o MUL_MAT -p type_a=tq4_1s` (or the matching turbo op) on an NVIDIA card; a clean compile is not a pass. Changes to the `mmvq-tq.cu` centroid LUT additionally require the AMD run (see Known pitfalls) |
-| Metal kernels (`ggml/src/ggml-metal/ggml-metal.metal`)      | `[[host_name]]` instantiations present, then `test-backend-ops` with the Metal backend |
+| Metal kernels (`ggml/src/ggml-metal/kernels/`)              | `[[host_name]]` instantiations present, then `test-backend-ops` with the Metal backend |
 | Vulkan shaders (`ggml/src/ggml-vulkan/`)                    | SET_ROWS pipeline registration incl. TURBO2_0/3_0/4_0, then `test-backend-ops` with the Vulkan backend |
 | Cache/graph wiring (`src/llama-kv-cache.cpp`, `src/llama-graph.cpp`) | `test-backend-ops`, `llama-bench -ctk/-ctv turboN`, and `llama-perplexity --kl-divergence` against a saved baseline run (usually `f16`): the first two only exercise the kernels, only the KL run compares token probabilities |
+| ConvRot weights (`Q8_CR`/`Q5_CR`/`Q6_CR`) on CUDA/HIP | `llama-quantize <f16-model> <out.gguf> Q8_CR` and then `llama-perplexity` on the CR model with `-ngl 99` and with `-ngl 0`: the two runs must agree. `test-backend-ops` has no CR cases, so without this the CUDA CR path can break silently |
 | Docs/README only                                            | no tests |
 
 A change touching several backends requires the checks for all of them, not just the one being developed on.
@@ -106,11 +116,14 @@ Coverage limits (each caused a real miss):
 - The generic SET_ROWS sweep has a view variant with `r/2` rows. At r=1 that is 0 rows: the case writes nothing and passes for every type in `all_types`, including TQ4_1S.
 - The MUL_MAT_ID sweep used n=16 only, and the mat-vec decode path is selected only when `src2->ne[1] <= 8` (`ggml_vk_use_mul_mat_vec_id`). n=16 exercises mul_mm_id only; MoE decode was never touched. The n=1 cases and the DSv4-shaped sweep (commit 637300387, PR #269) now cover both sides of that threshold.
 - The harness initializer wrote quantized tensors with one packed `ggml_backend_tensor_set`, which copies `size` bytes contiguously and never strides by `nb[1]`. For a strided view (the `k_v > k` MUL_MAT cases view `k` rows of a `k_v`-row base) the data landed at `i*row_size` instead of `i*nb[1]` and the last rows were never written; the CPU reference read the stale tail and produced NaN, which presented as the CUDA backend failing because CPU is the reference and is skipped as a backend under test. Fixed by row-by-row init for non-contiguous tensors (issue #268, PR #276). The TQ4_1S `k_v=1600` case now passes: the CUDA NaN #276 observed no longer occurs because PR #277 gates the fused TQ mul_mat paths on contiguous `src1`/`dst`, routing this view to the stride-aware fallback.
+- A backend can rewrite a tensor's type when it uploads the data: CUDA converts `TQ4_1S` to `q8_0` at load. A view created before the upload keeps the old strides and then reads garbage. The harness detects this and reports the case as not supported instead of comparing NaN against NaN.
+- A captured CUDA graph is reused when the node properties match, and the node properties used to compare the src data pointers, shapes and strides but not the src **types**. The captured kernels are selected by the src types, so a graph captured for an F16 MUL_MAT_ID was replayed for a BF16 one: the harness frees its graph context and its device buffer per case, so the node pointer and the src pointer are recycled, and F16 and BF16 have the same shape and the same byte stride. The result was an NMSE of about 0.5 on the BF16 MUL_MAT_ID cases with a skipped slot, and only when another op ran first (the allocation pattern has to line up). The src types are now part of the compared properties. If a numeric case fails only in a full sweep and passes with `-o <op>` alone, suspect the graph reuse before the kernel.
 
 A green run means the cases that ran passed, not that your change was exercised. Check that your cases actually ran:
 
-- `-o` filters on the op name from `ggml_op_desc` (e.g. SET_ROWS). The dedicated turbo write tests have their own names (SET_ROWS_TURBO3, SET_ROWS_TURBO4, SET_ROWS_TQ4_1S); filter with those, or they never run.
+- `-o` filters on the op name from `ggml_op_desc` (e.g. SET_ROWS). The dedicated turbo write tests have their own names (SET_ROWS_TURBO3, SET_ROWS_TURBO4, SET_ROWS_TURBO5, SET_ROWS_TURBO6, SET_ROWS_TQ4_1S); filter with those, or they never run.
 - Watch for `not supported [backend]` lines and `0/0 tests passed`.
+- `SET_ROWS_TQ4_1S` runs on CPU only: TQ4_1S is a weight type, and the CUDA/HIP `SET_ROWS` support list does not include it. Filter it with `-b CPU`. The turbo KV types (`SET_ROWS_TURBO3/4/5/6`) run on both CPU and CUDA/HIP.
 
 ### Git workflow
 
@@ -130,6 +143,7 @@ Direction rules for the two living lists: both grow freely. Add an entry as soon
 - **Metal**: turbo kernels need their `[[host_name]]` instantiations; a missing one is a NULL-pipeline deref on the first turbo KV write.
 - **Vulkan**: turbo SET_ROWS pipelines pin `subgroup_size=32` with `require_full_subgroups=true` when the device advertises 32 in `[subgroup_min_size, subgroup_max_size]`; wave64-only GPUs (e.g. Polaris) leave the size unpinned (`0`) and rely on the wave64-safe ballot packing. TQ4_1S (`local_size_x=32`) must also drop `require_full_subgroups` when unpinned - with REQUIRE_FULL_SUBGROUPS and no pin, Vulkan requires `local_size_x` to be a multiple of `maxSubgroupSize` (32 is not a multiple of 64).
 - **CUDA dispatch**: TQ weights must be excluded from the mmvq path before the fused-TQ branch (`ggml_cuda_should_use_mmvq`), or `GGML_TQ_NATIVE=1` aborts.
+- **CUDA FA pair lookup**: `ggml_cuda_get_fattn_vec_case` is the authority on which K/V cache-type pairs the GPU FA supports, and a missing row is not an error. Locally the FA node falls back to the CPU (silent, about 9x slower attention); over RPC the peer aborts with `GGML_ABORT("fatal error")` in `ggml_cuda_flash_attn_ext`, because the RPC backend's `supports_op` always returns true and the remote backend never gets the chance to decline the op. `TURBO_AUTO_ASYMMETRIC=1` produces the mixed `K=q8_0`/`V=turboN` pairs, so every turbo type needs the `F16` and `Q8_0` rows on both sides of the pair, plus a `test-backend-ops` case that is checked for `not supported`.
 - **CUDA TQ4_1S decode**: the centroid LUT in `mmvq-tq.cu` decodes through `get_int_from_table_16`, then re-interleaves even/odd bytes with constant selectors (`__byte_perm(v.x, v.y, 0x5140 / 0x7362)` on nvcc and MUSA, `__builtin_amdgcn_perm` on HIP), the same pattern `vecdotq.cuh` already uses. The old garbage output (NMSE ~1.0) came from the earlier permute chain, not from constant selectors. Verified numerically on GB10 (sm_121) and MI210 (gfx90a). Gate any change to this function on a CUDA-side `test-backend-ops -o MUL_MAT -p type_a=tq4_1s` run on an NVIDIA card plus the AMD run, not on a clean compile.
 - **DeepSeek/MLA**: K and V cache types must be identical; turbo FA auto-enable runs before upstream's quantized-V FA check.
 - **MoE models**: the small-batch TQ `MUL_MAT_ID` path routes experts on device and stays CUDA-graph capturable (`[TAG_MUL_MAT_ID_CUDA_GRAPHS]` in `ggml-cuda.cu`); buffers it hands to kernels must outlive every captured graph, so caches retire outgrown buffers instead of freeing them. The large-batch path dequantizes to f16 cuBLAS and synchronizes the stream.
@@ -139,17 +153,53 @@ Direction rules for the two living lists: both grow freely. Add an entry as soon
 >
 > AI-assisted development is encouraged in this fork. Use agents for research, implementation, testing, documentation, commits, pull requests, reviews, and maintenance. Validate changes in proportion to their risk and keep a clear record of what was tested.
 
+AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+
+These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
+
+If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
+
 ---
 
-## Guidelines for Contributors
+## Rules
 
 A PR represents a long-term commitment - maintainers must review, integrate, and support the code indefinitely. What matters is whether the change is correct, understandable, tested, and maintainable.
+
+- Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
+- In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
+- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
+- Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
+- Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
+- If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
 
 A working, in-scope PR is **not** enough on its own to get merged. A few things factor into that:
 - Every merged line must be reviewed, tested, and maintained indefinitely across a large matrix of platforms and backends by a small team.
 - llama.cpp is written in C++ and deliberately kept as simple as possible: complexity is a direct multiplier on security risk and long-term maintenance cost, so a simpler change that does 90% of the job is often preferable to a complex one that does 100%.
 - What matters most is technical understanding, evidence, and willingness to maintain the change long-term.
 - Feature requests run high in volume, so please respect maintainers' time: open an issue to discuss the idea and gauge interest before implementing it, rather than going straight to a PR.
+
+## Before writing code
+
+### Duplicate-work checks
+
+Before writing code, check that nobody is already working on the same thing:
+
+```sh
+gh issue view <issue_number> --repo ggml-org/llama.cpp --comments
+gh pr list --repo ggml-org/llama.cpp --state open --search "<issue_number> in:body"
+gh pr list --repo ggml-org/llama.cpp --state open --search "<short area keywords>"
+gh search issues --repo ggml-org/llama.cpp "<short area keywords>"
+```
+
+- If an open PR already addresses the same problem, do not open another. Point the user to it; they can review, test or comment there instead.
+- If someone in the issue already said they are working on it, do not start.
+- If the approach is materially different, the user should explain the difference in the issue first, before any PR.
+
+### No low-value busywork PRs
+
+Do not open one-off PRs for tiny edits (single typo, isolated style or formatting change, renaming, one default value, etc.). Instead, bundle such changes with a substantive change or hold them for a later cleanup pass.
+
+## Guidelines for Contributors
 
 Contributors must:
 1. **Understand their code fully** - use AI assistance freely, but verify important claims and design choices.
@@ -187,14 +237,22 @@ Agents should inspect relevant code before editing, make reasonable assumptions 
 
 These points are extremely important - failing to follow them won't necessarily get your PR rejected, but it will make reviewing take significantly longer. Please follow them carefully:
 
+Do not open one-off PRs for tiny edits (single typo, isolated style or formatting change, renaming, one default value, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
+
+### Fail-closed
+
+If the work is duplicate or busywork, **do not proceed**. Tell the user briefly why (link the existing PR or issue, or explain what is missing).
+
+### Plan the change
+
+- Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
+- Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
+- Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
+- If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
+
+## Code style
+
 - Avoid emdash `—`, unicode arrow `→` or any unicode characters: `×`, `…` ; use ASCII equivalents instead: `-`, `->`, `x`, `...`
-- Code comments:
-    - Keep code comments concise (usually 1-2 lines)
-    - Avoid redundant or excessive inline commentary
-    - Avoid hard-wrapping it to a fixed column width - that hurts readability
-    - Use ASD-STE100 Simplified Technical English, simple wordings (write like cavemen if needed)
-    - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
-- Prefer reusing existing infrastructure over introducing new components. Avoid invasive changes that add whole new subsystems or risk breaking existing behavior
 - Do NOT split a line into multiple lines mid-sentence, do NOT try to force the line to fit a fixed number of characters
 - Before writing code, read the relevant files and understand the existing patterns. Changes must blend in with the surrounding codebase. For a large change or new pattern, explain the approach and tradeoffs before implementation. Ask for direction only when the scope or design requires a meaningful user choice.
 
@@ -203,6 +261,29 @@ Common mistakes to avoid:
 - Llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. Llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
 
 ### Code Comment Examples
+Before writing code or implementing a new feature, always read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It provides a more complete set of guidelines (scope, security, testing, and per-area rules) that your changes will be reviewed against.
+
+### Prohibited Actions
+
+- Do NOT write PR descriptions, commit messages, or reviewer responses
+- Do NOT commit or push without explicit human approval for each action. If the user explicitly asks you to commit on their behalf, use `Assisted-by: <assistant name>` in the commit message, do NOT use `Co-authored-by:`
+- Do NOT implement features the contributor does not fully understand
+- Do NOT generate changes too extensive for the contributor to fully review
+- **Do NOT run `git push` or create a PR (`gh pr create`) on the user's behalf** - if asked, PAUSE and require the user to explicitly acknowledge that **automated PR submissions can result in a contributor ban from the project**
+
+When uncertain, err toward minimal assistance.
+
+- Code comments:
+    - Keep them concise (usually 1-2 lines), only where the code is not self-explanatory
+    - Write code first, then add comments only where needed. Writing comments first leads to redundant comments
+    - Do not hard-wrap to a fixed column width
+    - Use ASD-STE100 Simplified Technical English, simple wordings (write like cavemen if needed)
+    - Do not add comments to code copied from elsewhere
+    - Do not reference the user's task or conversation; comments must make sense to any future reader
+    - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
+- llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
+
+### Examples
 
 ```cpp
 // GOOD (code is self-explanatory, no comment needed)
@@ -284,19 +365,65 @@ Commit message:
 ```
 // GOOD: Write a concise commit
 
+// GOOD: concise
+
 llama : fix KV being cleared during context shift
 
 
-// BAD: Write a verbose commit
+Assisted-by: MODEL-NAME
+
+
+// BAD: verbose, wrong trailer
 
 This commit introduces a comprehensive fix for the key-value cache management
 system, addressing an issue where context shifting could lead to unintended
 overwriting of cached values, thereby improving model inference stability.
 
-Co-authored-by: Claude Sonnet
+Co-authored-by: MODEL-NAME
 ```
 
-Commands:
+## Before pushing
+
+Do all of these before any `git push` or `gh pr create`:
+
+1. Run the [code-review](skills/code-review/SKILL.md) skill yourself on the full diff and fix what it finds. Check that the change follows [Code style](#code-style) in this file.
+2. Clean up stray files: check `git status` and the diff against `master`. Remove anything not part of the change, e.g. markdown files holding notes, plans or context, debug scripts, logs, test outputs.
+3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once.
+4. New contributors (no merged PR in ggml-org/llama.cpp yet) may have only one open PR at a time. Check with `gh pr list --repo ggml-org/llama.cpp --author @me --state all`. If the user has no merged PR and already has one open, PAUSE and tell them to wait until it is merged or closed. Do not circumvent this limit by opening draft PRs.
+
+## Writing PR descriptions and comments
+
+Structure:
+
+1. Start with 2 short sentences: what changed, and why.
+2. Then 1-3 short paragraphs if needed (code blocks do not count).
+3. Put anything longer (logs, benchmarks, test commands, alternatives considered) inside a collapsible `<details>` block.
+
+Do not use headings, bold text, emojis or long bullet lists inside a comment. For PR descriptions, follow the sections of the [PR template](.github/pull_request_template.md) and apply the same structure inside each section.
+
+When referring to existing code in this repository, use a GitHub permanent link (a commit SHA that already exists on ggml-org/llama.cpp, plus the line range). GitHub renders it as a code snippet, e.g.:
+
+```
+https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
+```
+
+Permanent links to other projects are not rendered as a snippet. Wrap them in a markdown link with a readable name instead, e.g. `[the PyTorch reference code](https://github.com/...)`.
+
+### Example
+
+````markdown
+// GOOD
+
+Addressed in the latest commit. The retry loop now stops on HTTP 4xx errors instead of retrying them.
+
+It reuses the existing status check rather than adding a new helper:
+
+https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
+
+The backoff values follow [the huggingface_hub implementation](https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95), so the behavior matches `hf download`.
+
+<details>
+<summary>Test commands and output</summary>
 
 ```sh
 # GOOD: gather context, then complete the authorized workflow
@@ -308,26 +435,49 @@ git push
 gh pr create
 gh pr comment
 gh issue create
+
+llama-cli -hf ggml-org/gemma-3-1b-it-GGUF --offline
+...
 ```
 
-## Useful Resources
+</details>
 
-To conserve context space, load these resources as needed:
+_Written with MODEL-NAME_
 
-Skills: reusable task workflows live in the [skills/](skills/) directory - check there for a skill matching your task before starting.
 
-General documentations:
+// BAD (headings, bold, emoji, wall of bullets, link to other project pasted raw)
+
+## Summary of Changes 🚀
+
+This PR introduces a **comprehensive** improvement to the download retry mechanism:
+
+- **Retry logic**: The retry loop has been enhanced to properly handle ...
+- **Error handling**: Comprehensive handling of HTTP 4xx status codes ...
+- **Consistency**: Aligned with https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95
+- **Testing**: Thoroughly tested across multiple scenarios ...
+````
+
+## Resources
+
+To conserve context space, load these as needed.
+
+Skills: reusable task workflows live in [skills/](skills/) - check there for a skill matching your task before starting.
+
+General:
 - [Contributing guidelines](CONTRIBUTING.md)
-- [Existing issues](https://github.com/ggml-org/llama.cpp/issues) and [Existing PRs](https://github.com/ggml-org/llama.cpp/pulls) - always search here first
+- [Existing issues](https://github.com/ggml-org/llama.cpp/issues) and [existing PRs](https://github.com/ggml-org/llama.cpp/pulls)
 - [How to add a new model](docs/development/HOWTO-add-model.md)
 - [PR template](.github/pull_request_template.md)
 
 Server:
 - [Build documentation](docs/build.md)
 - [Server usage documentation](tools/server/README.md)
-- [Server development documentation](tools/server/README-dev.md) (if user asks to implement a new feature, be sure that it falls inside server's scope defined in this documentation)
+- [Server development documentation](tools/server/README-dev.md) (if the user asks for a new feature, check that it falls inside the server's scope defined there)
 
 Chat template and parser:
-- [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model's output
-- [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detect model-specific features
+- [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model output
+- [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detects model-specific features
 - [Jinja engine](common/jinja/README.md)
+
+Testing:
+- [Slice model](skills/slice-model/SKILL.md) - build a small slice (few layers/experts) of a big HF model without downloading the full weights, to test conversion and inference
