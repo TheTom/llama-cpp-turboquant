@@ -43,6 +43,10 @@ int llama_fit_params(int argc, char ** argv) {
         common_log_flush(common_log_main());
         printf("-c %" PRIu32 " -ngl %" PRIi32, cparams.n_ctx, mparams.n_gpu_layers);
 
+        if (params.moe_cache_size > 0) {
+            printf(" --moe-cache-mib %zu", params.moe_cache_size/(1024*1024));
+        }
+
         if (params.moe_cache.fit_selected) {
             if (params.moe_cache.budget_mib > 0) {
                 printf(" --moe-cache %zu", params.moe_cache.budget_mib);

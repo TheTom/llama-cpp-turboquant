@@ -2832,6 +2832,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = (size_t) value*1024*1024;
+            // the fit reserves this buffer when it plans the placement
+            params.moe_cache.llama_layer_size = params.moe_cache_size;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
