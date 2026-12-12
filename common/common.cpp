@@ -1288,13 +1288,20 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
+    // the llama-layer MoE cache and the backend-layer one are mutually exclusive:
+    // the fit plans for the llama-layer one by reserving its device buffer
+    params.moe_cache.llama_layer_size = params.moe_cache_size;
+    common_moe_cache_params cache_params = params.moe_cache;
+    if (!moe_cache_fit) {
+        // the backend-layer cache is not planned for here, the llama-layer one always is
+        cache_params.mode = COMMON_MOE_CACHE_MODE_OFF;
+    }
+
     const common_params_fit_status fit_status = common_fit_params(
             params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
-            // the llama-layer MoE cache and the backend-layer one are mutually
-            // exclusive, so the fit must not plan for the backend-layer one
-            params.moe_cache_size > 0 ? nullptr : (moe_cache_fit ? &params.moe_cache : nullptr),
+            moe_cache_fit ? &params.moe_cache : &cache_params,
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
             has_draft || spec_mtp ? &extra : nullptr,

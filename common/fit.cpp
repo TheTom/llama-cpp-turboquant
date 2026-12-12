@@ -542,6 +542,23 @@ static void common_params_fit_impl(
         moe_cache->fit_selected = false;
     }
 
+    // the llama-layer MoE cache copies the hot experts into a device buffer, the fit has to leave room for it
+    const size_t llama_cache_size = moe_cache ? moe_cache->llama_layer_size : 0;
+
+    // the probes must not create the cache: it would take the device memory that the fit is planning for.
+    // the cache is reserved in the margins instead
+    const size_t cparams_cache_size = cparams->moe_cache_size;
+    cparams->moe_cache_size = 0;
+
+    // restore what was changed when the fit returns
+    struct fit_scope {
+        llama_context_params * cparams;
+        size_t cparams_cache_size;
+        ~fit_scope() {
+            cparams->moe_cache_size = cparams_cache_size;
+        }
+    } fit_scope { cparams, cparams_cache_size };
+
     // with non-unified kv, we need to take into account n_streams
     // for example, if memory can hold more than model's trained context size, we must extend the n_ctx to hold enough n_streams
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
@@ -647,6 +664,25 @@ static void common_params_fit_impl(
         for (size_t id = 0; id < nd; id++) {
             margins.push_back(margins_s[id]);
         }
+    }
+
+    // the llama-layer cache takes a device buffer, the fit has to leave room for it.
+    // the cache splits the buffer among the devices by their free memory when the tensor split is unset
+    if (llama_cache_size > 0) {
+        int64_t free_total = 0;
+        for (size_t id = 0; id < nd; id++) {
+            free_total += dmds_full[id].free;
+        }
+        if (nd == 0 || free_total <= 0) {
+            margins[0] += llama_cache_size;
+        } else {
+            for (size_t id = 0; id < nd; id++) {
+                // the share in permille first: the multiplication would overflow
+                const int64_t permille = dmds_full[id].free * 1000 / free_total;
+                margins[id] += (int64_t) llama_cache_size * permille / 1000;
+            }
+        }
+        LOG_TRC("%s: reserving %" PRId64 " MiB for the llama-layer MoE cache\n", __func__, (int64_t)(llama_cache_size/MiB));
     }
 
     std::vector<std::string> dev_names;
@@ -1049,6 +1085,7 @@ static void common_params_fit_impl(
 
     auto get_cache_candidate_memory = [&](const std::vector<uint32_t> & layers,
             dmds_t & candidate_memory) {
+        LOG_TRC("%s: cache candidate: %zu layers\n", __func__, layers.size());
         std::vector<float> candidate_split(llama_max_devices(), 0.0f);
         std::vector<llama_model_tensor_buft_override> candidate_overrides(ntbo, {nullptr, nullptr});
         llama_model_params candidate = *mparams;
@@ -1064,9 +1101,13 @@ static void common_params_fit_impl(
                 candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level);
         add_extra_memory(candidate_memory);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
+            LOG_TRC("%s: cache candidate: the device inventory changed\n", __func__);
             return false;
         }
         for (size_t id = 0; id < nd; id++) {
+            LOG_TRC("%s: cache candidate: id=%zu, %" PRId64 " MiB used, %" PRId64 " MiB free, margin %" PRId64 " MiB\n",
+                    __func__, id, (int64_t)(candidate_memory[id].mb.total()/MiB),
+                    (int64_t)(candidate_memory[id].free/MiB), (int64_t)(margins[id]/MiB));
             if (candidate_memory[id].mb.total() > INT64_MAX ||
                 candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id]) {
                 return false;
@@ -1196,7 +1237,10 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
     if (hp_nex > 0 && global_surplus_cpu_moe > 0 && moe_cache &&
-        moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF && !moe_tensors.empty() && ntbo >= 2) {
+        (moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF || llama_cache_size > 0) &&
+        !moe_tensors.empty() && ntbo >= 2) {
+        LOG_TRC("%s: cache candidate: %zu routed expert tensors, %" PRId64 " MiB of host experts\n",
+                __func__, moe_tensors.size(), (int64_t)(llama_cache_size/MiB));
         std::vector<uint32_t> dense_layers(nd, 0);
         uint64_t assigned_layers = 0;
         for (size_t id = 0; id < nd; id++) {
@@ -1205,8 +1249,8 @@ static void common_params_fit_impl(
         }
 
         const uint64_t required_layers = (uint64_t)hp_ngl + 1;
+        const int main_gpu = mparams->main_gpu;
         if (assigned_layers == required_layers) {
-            const int main_gpu = mparams->main_gpu;
             if (main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
                 std::vector<uint32_t> main_layers(nd, 0);
                 main_layers[main_gpu] = (uint32_t)required_layers;
@@ -1219,6 +1263,16 @@ static void common_params_fit_impl(
             if (!cache_candidate_valid && get_cache_candidate_memory(dense_layers, cache_memory)) {
                 cache_layers = std::move(dense_layers);
                 cache_candidate_valid = true;
+            }
+        } else if (llama_cache_size > 0 && main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
+            // the llama-layer cache caches a layer that is on a device with its experts in host memory, so it
+            // wants all the layers on a device: try that placement when the stock one leaves layers on the host
+            std::vector<uint32_t> main_layers(nd, 0);
+            main_layers[main_gpu] = (uint32_t)required_layers;
+            if (get_cache_candidate_memory(main_layers, cache_memory)) {
+                cache_layers = std::move(main_layers);
+                cache_candidate_valid = true;
+                cache_candidate_main = true;
             }
         }
     }
@@ -1579,6 +1633,27 @@ static void common_params_fit_impl(
                 return;
             }
             LOG_INF("%s: MoE cache fit kept stock placement: %s\n", __func__, cache_fit.reason.c_str());
+        }
+    }
+
+    if (moe_cache && llama_cache_size > 0) {
+        // the llama-layer cache copies the hot experts into a device buffer, so the routed experts have to be in
+        // host memory while their layers stay on the device
+        uint64_t stock_layers = 0;
+        bool    stock_partial = false;
+        for (const ngl_t & layers : ngl_per_device) {
+            stock_layers += layers.n_layer;
+            stock_partial = stock_partial || layers.n_part > 0;
+        }
+        if (stock_layers >= (uint64_t) hp_ngl + 1 && !stock_partial) {
+            LOG_INF("%s: MoE cache fit kept the stock placement because it already has all the layers on the device\n", __func__);
+        } else if (!cache_candidate_valid) {
+            LOG_INF("%s: MoE cache fit kept the stock placement because the dense placement with the llama-layer cache does not fit\n", __func__);
+        } else {
+            set_cache_layer_split(cache_layers, *mparams, tensor_split, tensor_buft_overrides);
+            LOG_INF("%s: MoE cache fit selected the %s dense placement with a %" PRId64 " MiB llama-layer cache\n",
+                    __func__, cache_candidate_main ? "main-device" : "packed", (int64_t) (llama_cache_size/MiB));
+            return;
         }
     }
 

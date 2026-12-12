@@ -494,6 +494,7 @@ struct common_moe_cache_params {
     size_t budget_mib          = 0;
     bool mode_explicit         = false;
     bool fit_selected          = false;
+    size_t llama_layer_size    = 0; // device buffer of the llama-layer MoE cache, reserved by the fit
 };
 
 struct common_params {
