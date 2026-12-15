@@ -3344,15 +3344,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // turbo5_0/turbo6_0 pack 128 values per block. VEC instances exist for head dims 128 and 256 only. On CUDA at
         // head dim 512 (Gemma 4 global layers), decode on Turing+ uses the fused MMA-turbo kernel for the turbo pairs
         // with instances (ggml_cuda_fattn_mma_turbo56_pair_compiled, gate in ggml_cuda_flash_attn_ext); everything
-        // else converts K/V to f16 first and runs the generic MMA-f16 (or tile) kernel.
+        // else converts K/V to f16 first and runs the generic MMA-f16 kernel (or the tile kernel at 128/256).
         auto is_turbo56 = [](ggml_type t) {
             return t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
         };
-        auto turbo56_head_size_ok = [](int64_t ne0) {
+        // Head dim 512 needs Turing+ MMA: at D=512 the Volta MMA-f16 switch only handles GQA ratios that are a multiple of 4.
+        auto turbo56_head_size_ok = [cc](int64_t ne0) {
 #ifdef GGML_USE_HIP
+            GGML_UNUSED(cc);
             return ne0 == 128 || ne0 == 256;
 #else
-            return ne0 == 128 || ne0 == 256 || ne0 == 512;
+            return ne0 == 128 || ne0 == 256 || (ne0 == 512 && turing_mma_available(cc));
 #endif
         };
         if ((is_turbo56(K->type) && !turbo56_head_size_ok(K->ne[0])) ||
