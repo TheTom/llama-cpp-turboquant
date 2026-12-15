@@ -62,6 +62,14 @@ enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
 };
 
+// Build the tensor buffer override list of a fit candidate: the user's own
+// overrides come first, the fit's own overrides after them. The list is
+// terminated with an empty pattern, the loader stops there.
+std::vector<llama_model_tensor_buft_override> common_fit_candidate_overrides(
+        const llama_model_tensor_buft_override * user_overrides,
+        size_t n_user_overrides,
+        const std::vector<std::string> & fit_patterns);
+
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context

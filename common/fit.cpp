@@ -35,6 +35,23 @@ const char * common_moe_cache_tensor_override_pattern() {
     return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
 }
 
+std::vector<llama_model_tensor_buft_override> common_fit_candidate_overrides(
+        const llama_model_tensor_buft_override * user_overrides,
+        size_t n_user_overrides,
+        const std::vector<std::string> & fit_patterns) {
+    std::vector<llama_model_tensor_buft_override> overrides(
+        n_user_overrides + fit_patterns.size() + 1, {nullptr, nullptr});
+
+    for (size_t i = 0; i < n_user_overrides; i++) {
+        overrides[i] = user_overrides[i];
+    }
+    for (size_t i = 0; i < fit_patterns.size(); i++) {
+        overrides[n_user_overrides + i] = {fit_patterns[i].c_str(), ggml_backend_cpu_buffer_type()};
+    }
+
+    return overrides;
+}
+
 struct common_moe_cache_fit_pool {
     ggml_type type = GGML_TYPE_COUNT;
     size_t expert_size = 0;
@@ -1443,7 +1460,6 @@ static void common_params_fit_impl(
                     // Build candidate: all layers on main GPU, the 'mid'
                     // smallest-footprint layers' experts moved to CPU
                     std::vector<float> candidate_split(llama_max_devices(), 0.0f);
-                    std::vector<llama_model_tensor_buft_override> candidate_overrides(ntbo, {nullptr, nullptr});
                     llama_model_params candidate = *mparams;
 
                     candidate.n_gpu_layers = 0;
@@ -1457,12 +1473,12 @@ static void common_params_fit_impl(
                     // Per-layer overrides: evict the chosen layers' experts to CPU
                     // after the user's own overrides, so they stay in effect
                     pattern_strings.clear();
-                    int n_overrides = 0;
-                    for (int i = 0; i < mid && n_overrides + (int)n_user_tbo < (int)ntbo - 1; i++) {
+                    const int max_evictions = (int)ntbo - 1 - (int)n_user_tbo;
+                    for (int i = 0; i < mid && (int)pattern_strings.size() < max_evictions; i++) {
                         pattern_strings.push_back(llm_ffn_exps_block_regex(order[i]));
-                        candidate_overrides[n_user_tbo + n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
-                    candidate_overrides[n_user_tbo + n_overrides] = {nullptr, nullptr};
+                    const std::vector<llama_model_tensor_buft_override> candidate_overrides =
+                        common_fit_candidate_overrides(tensor_buft_overrides, n_user_tbo, pattern_strings);
                     candidate.tensor_buft_overrides = candidate_overrides.data();
                     candidate.use_extra_bufts = false;
 
