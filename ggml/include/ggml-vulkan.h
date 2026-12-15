@@ -36,6 +36,8 @@ GGML_BACKEND_API VkPhysicalDevice ggml_backend_vk_get_physical_device(ggml_backe
 GGML_BACKEND_API uint32_t      ggml_backend_vk_get_queue_family(ggml_backend_t backend);
 GGML_BACKEND_API void          ggml_backend_vk_lock_queue(ggml_backend_t backend);
 GGML_BACKEND_API void          ggml_backend_vk_unlock_queue(ggml_backend_t backend);
+// the packed IQ1/IQ2/IQ3 grid tables, see IQ_GRID_BINDING in the shaders
+GGML_BACKEND_API VkBuffer      ggml_backend_vk_get_iq_grid_buffer(ggml_backend_t backend);
 #endif
 
 #ifdef  __cplusplus
