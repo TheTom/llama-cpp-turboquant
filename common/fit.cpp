@@ -99,6 +99,69 @@ std::vector<llama_model_tensor_buft_override> common_fit_candidate_overrides(
     return overrides;
 }
 
+std::string common_fit_params_args(
+        const llama_model_params & mparams,
+        const llama_context_params & cparams,
+        size_t llama_cache_size,
+        const common_moe_cache_params & moe_cache) {
+    std::string args = string_format("-c %" PRIu32 " -ngl %" PRIi32, cparams.n_ctx, mparams.n_gpu_layers);
+
+    if (llama_cache_size > 0) {
+        args += string_format(" --moe-cache-mib %zu", llama_cache_size/(1024*1024));
+    }
+
+    if (moe_cache.fit_selected) {
+        if (moe_cache.budget_mib > 0) {
+            args += string_format(" --moe-cache %zu", moe_cache.budget_mib);
+        } else {
+            args += string_format(" --moe-cache %s", moe_cache.mode == COMMON_MOE_CACHE_MODE_AUTO ? "auto" : "on");
+        }
+    }
+
+    // the repack policy is not tied to the MoE cache: the fit can turn it off for any placement
+    if (!mparams.use_extra_bufts) {
+        args += " --no-repack";
+    }
+
+    // the tensor split has to be printed whenever a device has a share, even when only the first one
+    // has it: the placement depends on it. the trailing zeros are dropped, the parser fills them
+    // with zero again.
+    if (mparams.tensor_split != nullptr) {
+        size_t nd = 0;
+        for (size_t id = 0; id < llama_max_devices(); id++) {
+            if (mparams.tensor_split[id] != 0.0f) {
+                nd = id + 1;
+            }
+        }
+        if (nd > 0) {
+            args += " -ts ";
+            for (size_t id = 0; id < nd; id++) {
+                if (id > 0) {
+                    args += ",";
+                }
+                args += string_format("%" PRIu32, uint32_t(mparams.tensor_split[id]));
+            }
+        }
+    }
+
+    if (mparams.tensor_buft_overrides != nullptr) {
+        const size_t ntbo = llama_max_tensor_buft_overrides();
+        std::string overrides;
+        for (size_t itbo = 0; itbo < ntbo && mparams.tensor_buft_overrides[itbo].pattern != nullptr; itbo++) {
+            if (itbo > 0) {
+                overrides += ",";
+            }
+            overrides += string_format("%s=%s", mparams.tensor_buft_overrides[itbo].pattern,
+                    ggml_backend_buft_name(mparams.tensor_buft_overrides[itbo].buft));
+        }
+        if (!overrides.empty()) {
+            args += " -ot \"" + overrides + "\"";
+        }
+    }
+
+    return args;
+}
+
 struct common_moe_cache_fit_pool {
     ggml_type type = GGML_TYPE_COUNT;
     size_t expert_size = 0;

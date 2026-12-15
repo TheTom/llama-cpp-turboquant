@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "fit.h"
 #include "llama.h"
 #include "speculative.h"
 
@@ -466,6 +467,109 @@ static void test(void) {
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
+
+    printf("test-arg-parser: test the fitted arguments round trip\n\n");
+
+    {
+        // the arguments the fit prints have to reproduce the placement when they are replayed:
+        // the tensor split and the repack policy are part of it
+        auto split_to_args = [](const std::vector<float> & split, bool use_extra_bufts) {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.n_gpu_layers     = 13;
+            mparams.use_extra_bufts  = use_extra_bufts;
+            mparams.tensor_split     = split.data();
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx = 4096;
+
+            common_moe_cache_params moe_cache;
+
+            return common_fit_params_args(mparams, cparams, 0, moe_cache);
+        };
+
+        auto replay = [&list_str_to_char](const std::string & args, common_params & parsed) {
+            // the arguments are printed as one line, the shell would split them at the spaces
+            std::vector<std::string> tokens;
+            std::string token;
+            for (char c : args) {
+                if (c == ' ') {
+                    if (!token.empty()) {
+                        tokens.push_back(token);
+                        token.clear();
+                    }
+                    continue;
+                }
+                token += c;
+            }
+            if (!token.empty()) {
+                tokens.push_back(token);
+            }
+
+            // the quotes around the tensor buffer overrides are for the shell
+            for (std::string & t : tokens) {
+                if (t.size() > 1 && t.front() == '"' && t.back() == '"') {
+                    t = t.substr(1, t.size() - 2);
+                }
+            }
+
+            std::vector<std::string> argv = {"binary_name", "-m", "model.gguf"};
+            for (std::string & t : tokens) {
+                argv.push_back(t);
+            }
+
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), parsed, LLAMA_EXAMPLE_COMMON));
+        };
+
+        // one device: the split has to survive, even when it is the only device with a share
+        {
+            std::vector<float> split(llama_max_devices(), 0.0f);
+            split[0] = 13.0f;
+
+            const std::string args = split_to_args(split, false);
+            assert(args.find("-ts 13") != std::string::npos);
+
+            common_params parsed;
+            replay(args, parsed);
+            assert(parsed.tensor_split[0] == 13.0f);
+            for (size_t i = 1; i < llama_max_devices(); i++) {
+                assert(parsed.tensor_split[i] == 0.0f);
+            }
+            assert(parsed.no_extra_bufts == true);
+            assert(parsed.n_ctx == 4096);
+        }
+
+        // two devices: a trailing zero must not drop the split
+        {
+            std::vector<float> split(llama_max_devices(), 0.0f);
+            split[0] = 13.0f;
+
+            const std::string args = split_to_args(split, true);
+            assert(args.find("-ts 13") != std::string::npos);
+            assert(args.find("--no-repack") == std::string::npos);
+
+            common_params parsed;
+            replay(args, parsed);
+            assert(parsed.tensor_split[0] == 13.0f);
+            assert(parsed.no_extra_bufts == false);
+        }
+
+        // two devices with a share on both
+        {
+            std::vector<float> split(llama_max_devices(), 0.0f);
+            split[0] = 13.0f;
+            split[1] = 1.0f;
+
+            const std::string args = split_to_args(split, false);
+            assert(args.find("-ts 13,1") != std::string::npos);
+            assert(args.find("--no-repack") != std::string::npos);
+
+            common_params parsed;
+            replay(args, parsed);
+            assert(parsed.tensor_split[0] == 13.0f);
+            assert(parsed.tensor_split[1] == 1.0f);
+            assert(parsed.no_extra_bufts == true);
+        }
+    }
 
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";

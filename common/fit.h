@@ -80,6 +80,15 @@ std::vector<int64_t> common_fit_llama_cache_reserve(
         const std::vector<int64_t> & free_bytes,
         const std::vector<bool> & can_cache);
 
+// The fitted CLI arguments, formatted so that replaying them reproduces the placement: the tensor
+// split is printed whenever a device has a share, and the repack policy is printed whenever the fit
+// turned it off, whether or not an MoE cache was selected.
+std::string common_fit_params_args(
+        const llama_model_params & mparams,
+        const llama_context_params & cparams,
+        size_t llama_cache_size,
+        const common_moe_cache_params & moe_cache);
+
 // Build the tensor buffer override list of a fit candidate: the user's own
 // overrides come first, the fit's own overrides after them. The list is
 // terminated with an empty pattern, the loader stops there.
