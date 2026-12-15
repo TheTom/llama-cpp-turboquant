@@ -3357,8 +3357,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return ne0 == 128 || ne0 == 256 || (ne0 == 512 && turing_mma_available(cc));
 #endif
         };
+        // The D=576 MMA kernel assumes V is a view of K and reads K for V, so a separate turbo5/turbo6 V is declined there.
         if ((is_turbo56(K->type) && !turbo56_head_size_ok(K->ne[0])) ||
-            (is_turbo56(V->type) && !turbo56_head_size_ok(V->ne[0]))) {
+            (is_turbo56(V->type) && (K->ne[0] == 576 || !turbo56_head_size_ok(V->ne[0])))) {
             return BEST_FATTN_KERNEL_NONE;
         }
         if (!ggml_cuda_fattn_turbo56_pair_supported(K->type, V->type)) {
