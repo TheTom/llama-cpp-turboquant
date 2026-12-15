@@ -3378,11 +3378,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        if (Q->ne[0] == 512 && gqa_ratio % 2 != 0) {
+            return BEST_FATTN_KERNEL_NONE; // At D=512 neither the tile nor the Volta MMA-f16 kernel has a case for an odd GQA ratio.
+        }
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
         if (Q->ne[1] * gqa_ratio_eff <= 16) {
             return BEST_FATTN_KERNEL_TILE; // On Volta tensor cores are only faster for sufficiently large matrices.
+        }
+        if (Q->ne[0] == 512 && gqa_ratio % 4 != 0) {
+            return BEST_FATTN_KERNEL_TILE; // The Volta MMA-f16 switch has no D=512 case for GQA ratios that are not a multiple of 4.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
