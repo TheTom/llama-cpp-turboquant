@@ -338,6 +338,10 @@ struct server_slot {
     bool has_next_token = true;
     bool has_new_line   = false;
     bool truncated      = false;
+    // A restored checkpoint leaves a short prompt suffix to evaluate. Keep that
+    // suffix out of mixed decode batches; the CUDA path is not stable when it is
+    // evaluated concurrently with other active slots.
+    bool prompt_checkpoint_restored = false;
 
     stop_type stop;
 
@@ -3808,6 +3812,11 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // a slot that processes a restored prompt suffix needs a batch of its own
+        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.prompt_checkpoint_restored && slot.state == SLOT_STATE_PROCESSING_PROMPT;
+        });
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3816,6 +3825,10 @@ private:
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
+            }
+
+            if (has_checkpoint_restored_prompt) {
+                return; // the restored prompt suffix must be evaluated alone
             }
 
             // check if we can batch this slot with the previous one
@@ -4233,6 +4246,8 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
+                                        slot.prompt_checkpoint_restored = true;
+
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
@@ -4293,6 +4308,14 @@ private:
                         if (batch.size() + slot.task->n_tokens() > n_batch_max) {
                             return;
                         }
+                    }
+
+                    // A restored-checkpoint slot is unstable when co-batched with other
+                    // active slots (turbo/CUDA path). Give it its own batch: if other slots
+                    // already contributed to this batch, defer - the next update_slots() it
+                    // starts empty and fills a FULL batch instead of one token per iteration.
+                    if (slot.prompt_checkpoint_restored && n_tokens_prev > 0) {
+                        return;
                     }
 
                     // note: the prompt timing is advanced in post_decode(), so it does not cover
@@ -4510,6 +4533,8 @@ private:
 
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
+
+                        slot.prompt_checkpoint_restored = false;
 
                         slot.init_sampler();
                     } else {
