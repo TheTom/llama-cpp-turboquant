@@ -324,6 +324,12 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(adaptive_params.speculative.draft.n_min_adaptive == 5);
 
+    argv = {"binary_name", "-m", "model_file.gguf", "--gdn-replay"};
+    for (auto example : { LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI }) {
+        common_params legacy;
+        GGML_ASSERT(common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy, example));
+    }
+
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-chain", "8"};
     common_params chain_params;
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), chain_params, LLAMA_EXAMPLE_SPECULATIVE));
