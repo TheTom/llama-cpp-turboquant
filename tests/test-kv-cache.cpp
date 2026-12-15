@@ -70,6 +70,32 @@ int main() {
         llama_log_set(nullptr, nullptr);
     }
 
+    // Lightning indexer graphs multiply a whole head by the Hadamard matrix.
+    // Disabling optional KV rotation must leave this matrix at full width.
+    for (llm_arch arch : { LLM_ARCH_GLM_DSA, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
+                           LLM_ARCH_DOTS3NOTE, LLM_ARCH_MISTRAL_LARGE4 }) {
+        std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.indexer_head_size = 128;
+        model->hparams.n_embd_head_k_full = 128;
+
+        for (bool enabled : { true, false }) {
+            model->attn_rot = enabled;
+            llama_kv_cache lid(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr,
+                    "", arch != LLM_ARCH_DEEPSEEK4);
+            const auto * rot = lid.get_k_rot().at(0);
+            GGML_ASSERT(rot && rot->ne[0] == 128 && rot->ne[1] == 128);
+        }
+
+        // The same model's main cache still respects the optional rotation setting.
+        model->attn_rot = false;
+        model->hparams.n_embd_head_k_full = 256;
+        llama_kv_cache main_cache(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(main_cache.get_k_rot().at(0) == nullptr);
+    }
+
     {
         std::unique_ptr<llama_model> target(llama_model_create(LLM_ARCH_GEMMA4, llama_model_default_params()));
         std::unique_ptr<llama_model> assistant(llama_model_create(LLM_ARCH_GEMMA4_ASSISTANT, llama_model_default_params()));
