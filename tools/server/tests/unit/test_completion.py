@@ -3,6 +3,9 @@ import pytest
 import requests
 import time
 import random
+import os
+import re
+import threading
 
 from openai import OpenAI
 from utils import *
@@ -811,6 +814,91 @@ def test_completion_checkpoint_kept_after_restore():
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
         assert cache_n(prefix + suffix) == len(prefix) - 1
+
+
+# a restored checkpoint suffix must be evaluated in a batch of its own, also while another slot is generating
+def test_completion_checkpoint_restored_suffix_own_batch(tmp_path):
+    global server
+    server = ServerPreset.tinygemma3()
+    server.n_slots = 2
+    server.n_batch = 64
+    server.n_ubatch = 64
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.debug = True
+    server.server_slots = True
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    def tokenize(content):
+        res = server.make_request("POST", "/tokenize", data={"content": content})
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    prefix = tokenize("Purple elephants quietly compose sonnets about tax law in the moonlight")
+    suffix = tokenize("The quick brown fox jumps over the lazy dog while the farmer counts his sheep and the sun slowly sets behind the distant hills")
+
+    # the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prefix + suffix[:4],
+        "n_predict": 1,
+        "cache_prompt": True,
+        "id_slot": 0,
+    })
+    assert res.status_code == 200
+
+    # the other slot starts generating and stays busy while the prompt is restored
+    def generate():
+        return server.make_request("POST", "/completion", data={
+            "prompt": "Tell me a long story about a lighthouse keeper and a very large cat",
+            "n_predict": 1000,
+            "id_slot": 1,
+        })
+
+    worker = threading.Thread(target=generate)
+    worker.start()
+    try:
+        for _ in range(300):
+            slots = server.make_request("GET", "/slots").body
+            slot = [s for s in slots if s["id"] == 1][0]
+            if slot["is_processing"] and slot["next_token"][0]["n_decoded"] > 0:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the second slot did not start generating")
+
+        log_pos = os.path.getsize(server.log_path)
+
+        # the restored prompt: the checkpoint is reused, the rest of the prompt is evaluated
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prefix + suffix,
+            "n_predict": 1,
+            "cache_prompt": True,
+            "id_slot": 0,
+        })
+        assert res.status_code == 200
+        assert res.body["timings"]["cache_n"] == len(prefix) - 1
+        n_prompt = res.body["timings"]["prompt_n"]
+
+        with open(server.log_path) as f:
+            f.seek(log_pos)
+            log = f.read()
+    finally:
+        worker.join()
+
+    # the restored suffix was evaluated in multi-token batches, without the generating slot
+    batches = [line for line in log.split("\n") if "prompt batch:" in line and "id  0" in line]
+    assert batches, "the restored prompt was not evaluated"
+    n_evaluated = 0
+    for line in batches:
+        m = re.search(r"prompt batch: (\d+) tokens, batch size (\d+)", line)
+        assert m is not None, f"unexpected prompt batch log line: {line}"
+        n_tokens = int(m.group(1))
+        n_batch  = int(m.group(2))
+        assert n_tokens > 1, f"the restored suffix must not be evaluated one token at a time: {line}"
+        assert n_batch == n_tokens, f"the restored suffix must not share the batch with another slot: {line}"
+        n_evaluated += n_tokens
+    assert n_evaluated == n_prompt
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away

@@ -4533,6 +4533,9 @@ private:
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
+                    SLT_DBG(slot, "prompt batch: %d tokens, batch size %d\n",
+                            (int) n_tokens_cur, (int) batch.size());
+
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
