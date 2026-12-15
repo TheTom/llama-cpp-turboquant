@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <set>
 #include <string>
+#include <regex>
 #include <vector>
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
@@ -33,6 +34,52 @@ class common_params_fit_exception : public std::runtime_error {
 
 const char * common_moe_cache_tensor_override_pattern() {
     return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
+}
+
+std::vector<int64_t> common_fit_llama_cache_reserve(
+        size_t cache_bytes,
+        const std::vector<float> & tensor_split,
+        const std::vector<int64_t> & free_bytes,
+        const std::vector<bool> & can_cache) {
+    const size_t nd = can_cache.size();
+
+    std::vector<int64_t> reserve(nd, 0);
+    if (cache_bytes == 0 || nd == 0) {
+        return reserve;
+    }
+
+    // the runtime splits the buffer by the tensor split when it is set, by the free memory otherwise
+    bool split_by_free = tensor_split.size() < nd;
+    if (!split_by_free) {
+        split_by_free = true;
+        for (size_t id = 0; id < nd; id++) {
+            if (tensor_split[id] != 0.0f) {
+                split_by_free = false;
+                break;
+            }
+        }
+    }
+
+    double sum = 0.0;
+    for (size_t id = 0; id < nd; id++) {
+        if (!can_cache[id]) {
+            continue;
+        }
+        sum += split_by_free ? (double) free_bytes[id] : (double) tensor_split[id];
+    }
+    if (sum <= 0.0) {
+        return reserve;
+    }
+
+    for (size_t id = 0; id < nd; id++) {
+        if (!can_cache[id]) {
+            continue;
+        }
+        const double share = (split_by_free ? (double) free_bytes[id] : (double) tensor_split[id]) / sum;
+        reserve[id] = (int64_t) (cache_bytes * share);
+    }
+
+    return reserve;
 }
 
 std::vector<llama_model_tensor_buft_override> common_fit_candidate_overrides(
@@ -683,24 +730,65 @@ static void common_params_fit_impl(
         }
     }
 
-    // the llama-layer cache takes a device buffer, the fit has to leave room for it.
-    // the cache splits the buffer among the devices by their free memory when the tensor split is unset
-    if (llama_cache_size > 0) {
-        int64_t free_total = 0;
-        for (size_t id = 0; id < nd; id++) {
-            free_total += dmds_full[id].free;
-        }
-        if (nd == 0 || free_total <= 0) {
-            margins[0] += llama_cache_size;
-        } else {
-            for (size_t id = 0; id < nd; id++) {
-                // the share in permille first: the multiplication would overflow
-                const int64_t permille = dmds_full[id].free * 1000 / free_total;
-                margins[id] += (int64_t) llama_cache_size * permille / 1000;
+    // the user's own tensor buffer overrides are kept, the fit's own overrides are appended after them.
+    // The fit used to refuse to run at all when the user had set any, which silently disabled it: the
+    // refusal is caught as a warning and the pre-fit parameters are restored, so the model loads with
+    // everything on the device.
+    //
+    // That matters for the qwen4 arch, which needs
+    // "-ot per_layer_token_embd=CPU" to keep the 10.7 GiB PLE n-gram table
+    // in host RAM. With the fit disabled by that override, the 35B-A3B
+    // model loads with its whole trunk on the card, the card goes to
+    // 99.7% and the compute buffer has nowhere to go.
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+
+    size_t n_user_tbo = 0;
+    if (mparams->tensor_buft_overrides) {
+        while (mparams->tensor_buft_overrides[n_user_tbo].pattern != nullptr) {
+            n_user_tbo++;
+            if (n_user_tbo + 1 >= ntbo) {
+                throw common_params_fit_exception("not enough tensor buffer override slots for the user's overrides, abort");
             }
         }
-        LOG_TRC("%s: reserving %" PRId64 " MiB for the llama-layer MoE cache\n", __func__, (int64_t)(llama_cache_size/MiB));
+        for (size_t i = 0; i < n_user_tbo; i++) {
+            tensor_buft_overrides[i] = mparams->tensor_buft_overrides[i];
+        }
     }
+
+    // do the user's own overrides move the routed experts to the host? then the cache can hold them on
+    // every device that has a layer, and the fit has to reserve the cache there
+    const bool user_experts_in_host = [&]() {
+        static const std::vector<std::string> expert_names = {
+            "blk.0.ffn_up_exps.weight",      "blk.0.ffn_down_exps.weight",
+            "blk.0.ffn_gate_exps.weight",    "blk.0.ffn_gate_up_exps.weight",
+            "blk.0.ffn_chexps.weight",       "blk.0.ffn_gate_chexps.weight",
+        };
+
+        for (size_t itbo = 0; itbo < n_user_tbo; itbo++) {
+            const char * pattern = tensor_buft_overrides[itbo].pattern;
+            if (pattern == nullptr || tensor_buft_overrides[itbo].buft != ggml_backend_cpu_buffer_type()) {
+                continue;
+            }
+            try {
+                const std::regex re(pattern);
+                for (const std::string & name : expert_names) {
+                    if (std::regex_search(name, re)) {
+                        return true;
+                    }
+                }
+            } catch (const std::regex_error &) {
+                // an invalid pattern matches nothing
+            }
+        }
+
+        return false;
+    }();
+
+    // the llama-layer cache takes a device buffer. the fit has to leave room for it on the devices
+    // that will hold it, which depends on the placement: the cache is split among the devices that
+    // have a layer with all of its experts in host memory, by the tensor split when it is set and
+    // by the free memory otherwise (src/llama-moe-cache.cpp). the reserve is computed per placement,
+    // in cache_reserve() below.
 
     std::vector<std::string> dev_names;
     {
@@ -725,6 +813,25 @@ static void common_params_fit_impl(
     int64_t sum_projected_model = 0;
     std::vector<int64_t> projected_free_per_device;
     projected_free_per_device.reserve(nd);
+
+    // the cache reserve of the stock placement: with the user's own overrides the experts can be in
+    // host memory on any device that gets a layer. the fit does not know the layer distribution of
+    // the automatic split, so it reserves the cache on every device the split gives a share to.
+    std::vector<int64_t> stock_cache_reserve(nd, 0);
+    if (llama_cache_size > 0 && user_experts_in_host) {
+        std::vector<float>  split(llama_max_devices(), 0.0f);
+        std::vector<int64_t> free(nd, 0);
+        for (size_t id = 0; id < llama_max_devices(); id++) {
+            if (mparams->tensor_split) {
+                split[id] = mparams->tensor_split[id];
+            }
+        }
+        for (size_t id = 0; id < nd; id++) {
+            free[id] = dmds_full[id].free;
+        }
+        stock_cache_reserve = common_fit_llama_cache_reserve(
+                llama_cache_size, split, free, std::vector<bool>(nd, true));
+    }
 
     if (nd == 0) {
         sum_projected_used = dmds_full.back().mb.total();
@@ -763,16 +870,16 @@ static void common_params_fit_impl(
         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
         if (nd == 1) {
-            if (projected_free_per_device[0] >= margins[0]) {
+            if (projected_free_per_device[0] >= margins[0] + stock_cache_reserve[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
-                    __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                    __func__, projected_free_per_device[0]/MiB, (margins[0] + stock_cache_reserve[0])/MiB);
                 log_stock_fit();
                 return;
             }
         } else {
             bool changes_needed = false;
             for (size_t id = 0; id < nd; id++) {
-                if (projected_free_per_device[id] < margins[id]) {
+                if (projected_free_per_device[id] < margins[id] + stock_cache_reserve[id]) {
                     changes_needed = true;
                     break;
                 }
@@ -897,8 +1004,6 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
 
-    const size_t ntbo = llama_max_tensor_buft_overrides();
-
     // The user's own tensor buffer overrides come first, the fit's overflow
     // overrides are appended after them. The fit used to refuse to run at
     // all when the user had set any, which silently disabled it: the
@@ -910,18 +1015,6 @@ static void common_params_fit_impl(
     // in host RAM. With the fit disabled by that override, the 35B-A3B
     // model loads with its whole trunk on the card, the card goes to
     // 99.7% and the compute buffer has nowhere to go.
-    size_t n_user_tbo = 0;
-    if (mparams->tensor_buft_overrides) {
-        while (mparams->tensor_buft_overrides[n_user_tbo].pattern != nullptr) {
-            n_user_tbo++;
-            if (n_user_tbo + 1 >= ntbo) {
-                throw common_params_fit_exception("not enough tensor buffer override slots for the user's overrides, abort");
-            }
-        }
-        for (size_t i = 0; i < n_user_tbo; i++) {
-            tensor_buft_overrides[i] = mparams->tensor_buft_overrides[i];
-        }
-    }
 
     // step 3: iteratively fill the back to front with "dense" layers
     //   - for a dense model simply fill full layers, giving each device a contiguous slice of the model
@@ -1100,6 +1193,54 @@ static void common_params_fit_impl(
         candidate.use_extra_bufts = false;
     };
 
+    std::vector<int64_t> free_bytes(nd); // the free memory the cache split falls back to
+    for (size_t id = 0; id < nd; id++) {
+        free_bytes[id] = dmds_full[id].free;
+    }
+
+    // the bytes the llama-layer cache takes on each device for a placement:
+    // the cache holds the experts of the layers that keep all of their experts in host memory, on the
+    // device the layer is assigned to. the further partial layers of a device overflow with
+    // LAYER_FRACTION_MOE, so their experts are in host memory, the first one only when it overflows
+    // with LAYER_FRACTION_MOE as well.
+    auto cache_reserve = [&](const std::vector<ngl_t> & ngl_per_device) {
+        std::vector<bool> can_cache(nd, false);
+        for (size_t id = 0; id < nd; id++) {
+            if (ngl_per_device[id].n_layer == 0) {
+                continue;
+            }
+            if (user_experts_in_host) {
+                // the user's own overrides can put the experts of any layer in host memory
+                can_cache[id] = true;
+                continue;
+            }
+            if (ngl_per_device[id].n_part > 0 &&
+                (ngl_per_device[id].overflow_type == LAYER_FRACTION_MOE || ngl_per_device[id].n_part > 1)) {
+                can_cache[id] = true;
+            }
+        }
+
+        std::vector<float> split(nd, 0.0f);
+        for (size_t id = 0; id < nd; id++) {
+            split[id] = (float) ngl_per_device[id].n_layer;
+        }
+
+        return common_fit_llama_cache_reserve(llama_cache_size, split, free_bytes, can_cache);
+    };
+
+    // the cache candidates keep all the routed experts in host memory, so every device that holds a
+    // layer can cache them
+    auto cache_candidate_reserve = [&](const std::vector<uint32_t> & layers) {
+        std::vector<bool> can_cache(nd, false);
+        std::vector<float> split(nd, 0.0f);
+        for (size_t id = 0; id < nd; id++) {
+            can_cache[id] = layers[id] > 0;
+            split[id]     = (float) layers[id];
+        }
+
+        return common_fit_llama_cache_reserve(llama_cache_size, split, free_bytes, can_cache);
+    };
+
     auto get_cache_candidate_memory = [&](const std::vector<uint32_t> & layers,
             dmds_t & candidate_memory) {
         LOG_TRC("%s: cache candidate: %zu layers\n", __func__, layers.size());
@@ -1121,12 +1262,14 @@ static void common_params_fit_impl(
             LOG_TRC("%s: cache candidate: the device inventory changed\n", __func__);
             return false;
         }
+        // the cache takes its buffer on the devices that hold a layer, split by the layer counts
+        const std::vector<int64_t> reserve = cache_candidate_reserve(layers);
         for (size_t id = 0; id < nd; id++) {
-            LOG_TRC("%s: cache candidate: id=%zu, %" PRId64 " MiB used, %" PRId64 " MiB free, margin %" PRId64 " MiB\n",
+            LOG_TRC("%s: cache candidate: id=%zu, %" PRId64 " MiB used, %" PRId64 " MiB free, margin %" PRId64 " MiB, cache %" PRId64 " MiB\n",
                     __func__, id, (int64_t)(candidate_memory[id].mb.total()/MiB),
-                    (int64_t)(candidate_memory[id].free/MiB), (int64_t)(margins[id]/MiB));
+                    (int64_t)(candidate_memory[id].free/MiB), (int64_t)(margins[id]/MiB), (int64_t)(reserve[id]/MiB));
             if (candidate_memory[id].mb.total() > INT64_MAX ||
-                candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id]) {
+                candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id] + reserve[id]) {
                 return false;
             }
         }
@@ -1177,6 +1320,13 @@ static void common_params_fit_impl(
         LOG_TRC("%s: id=%zu, target=%" PRId64 " MiB\n", __func__, id, targets[id]/MiB);
     }
 
+    // does a candidate placement fit into the target of a device, with the cache reserve of that
+    // placement? the reserve depends on the placement, so it cannot be part of the static target
+    auto fits_target = [&](size_t id, int64_t mem, const std::vector<ngl_t> & ngl_per_device) {
+        const std::vector<int64_t> reserve = cache_reserve(ngl_per_device);
+        return mem + reserve[id] <= targets[id];
+    };
+
     std::vector<ggml_backend_buffer_type_t> overflow_bufts; // which bufts the first partial layer of a device overflows to:
     overflow_bufts.reserve(nd);
     for (size_t id = 0; id < nd; id++) {
@@ -1212,7 +1362,7 @@ static void common_params_fit_impl(
         }
         if (ngl_per_device_high[id].n_layer > 0) {
             std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
-            if (mem_high[id] > targets[id]) {
+            if (!fits_target(id, mem_high[id], ngl_per_device_high)) {
                 assert(ngl_per_device_high[id].n_layer > ngl_per_device[id].n_layer);
                 uint32_t delta = ngl_per_device_high[id].n_layer - ngl_per_device[id].n_layer;
                 LOG_TRC("%s: start filling device %" PRIu32 ", delta=%" PRIu32 "\n", __func__, id, delta);
@@ -1229,7 +1379,7 @@ static void common_params_fit_impl(
                     }
                     const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
 
-                    if (mem_test[id] <= targets[id]) {
+                    if (fits_target(id, mem_test[id], ngl_per_device_test)) {
                         ngl_per_device = ngl_per_device_test;
                         mem            = mem_test;
                         LOG_TRC("%s: set ngl_per_device[%d].n_layer=%" PRIu32 "\n", __func__, id, ngl_per_device[id].n_layer);
@@ -1326,7 +1476,7 @@ static void common_params_fit_impl(
         size_t id_dense_start_high = nd - 1;
         std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
 
-        if (mem_high[id] > targets[id]) {
+        if (!fits_target(id, mem_high[id], ngl_per_device_high)) {
             assert(ngl_per_device_high[id].n_full() >= ngl_per_device[id].n_full());
             uint32_t delta = ngl_per_device_high[id].n_full() - ngl_per_device[id].n_full();
             while (delta > 1) {
@@ -1350,7 +1500,7 @@ static void common_params_fit_impl(
                 }
                 const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
 
-                if (mem_test[id] <= targets[id]) {
+                if (fits_target(id, mem_test[id], ngl_per_device_test)) {
                     ngl_per_device = ngl_per_device_test;
                     mem            = mem_test;
                     id_dense_start = id_dense_start_test;
@@ -1392,7 +1542,8 @@ static void common_params_fit_impl(
             }
             LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
             std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
-            if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+            if (fits_target(id, mem_test[id], ngl_per_device_test) &&
+                (id + 1 == nd || fits_target(id + 1, mem_test[id + 1], ngl_per_device_test))) {
                 ngl_per_device = ngl_per_device_test;
                 overflow_bufts = overflow_bufts_test;
                 mem            = mem_test;
@@ -1403,7 +1554,8 @@ static void common_params_fit_impl(
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                if (fits_target(id, mem_test[id], ngl_per_device_test) &&
+                    (id + 1 == nd || fits_target(id + 1, mem_test[id + 1], ngl_per_device_test))) {
                     ngl_per_device = ngl_per_device_test;
                     overflow_bufts = overflow_bufts_test;
                     mem            = mem_test;
@@ -1415,7 +1567,8 @@ static void common_params_fit_impl(
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                if (fits_target(id, mem_test[id], ngl_per_device_test) &&
+                    (id + 1 == nd || fits_target(id + 1, mem_test[id + 1], ngl_per_device_test))) {
                     ngl_per_device = ngl_per_device_test;
                     overflow_bufts = overflow_bufts_test;
                     mem            = mem_test;
@@ -1546,9 +1699,11 @@ static void common_params_fit_impl(
 
                     bool candidate_valid = (candidate_devs == devs && candidate_memory.size() == nd + 1);
                     if (candidate_valid) {
+                        // the cache takes its buffer on the devices that hold a layer, split by the layer counts
+                        const std::vector<int64_t> reserve = cache_candidate_reserve(cache_layers);
                         for (size_t id = 0; id < nd; id++) {
                             if (candidate_memory[id].mb.total() > INT64_MAX ||
-                                candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id]) {
+                                candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id] + reserve[id]) {
                                 candidate_valid = false;
                                 break;
                             }

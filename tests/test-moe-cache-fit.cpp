@@ -202,6 +202,50 @@ int main() {
         expect(n_loaded == 1, "the loader must see the user's override alone");
     }
 
+    {
+        // the llama-layer cache takes its buffer on the devices that have a layer with all of its
+        // experts in host memory, split by the tensor split. a 13,0 split with only the first device
+        // holding host experts puts the whole cache there, so the first device has to have room for
+        // it: 8192 MiB free is not enough next to 6656 MiB of dense weights, 8960 MiB is.
+        const std::vector<float> split_13_0 = {13.0f, 0.0f};
+        const std::vector<float> split_13_1 = {13.0f, 1.0f};
+        const std::vector<bool>  only_0     = {true, false};
+        const std::vector<bool>  both       = {true, true};
+
+        const std::vector<int64_t> free_8192 = {8192*(int64_t)MiB, 8192*(int64_t)MiB};
+        const std::vector<int64_t> free_8960 = {8960*(int64_t)MiB, 8960*(int64_t)MiB};
+
+        // only the first device has host experts: it takes the whole cache
+        const auto reserve_13_0 = common_fit_llama_cache_reserve(2048*MiB, split_13_0, free_8192, only_0);
+        expect(reserve_13_0.size() == 2, "the reserve has one entry per device");
+        expect(reserve_13_0[0] == 2048*(int64_t)MiB,
+                "the only device with host experts takes the whole cache");
+        expect(reserve_13_0[1] == 0, "a device without host experts takes no cache");
+
+        // the dense weights of the 13 layers leave this much room on the first device
+        const int64_t room_8192 = free_8192[0] - 6656*(int64_t)MiB;
+        const int64_t room_8960 = free_8960[0] - 6656*(int64_t)MiB;
+        expect(room_8192 < reserve_13_0[0], "8192 MiB free do not fit the cache next to the dense weights");
+        expect(room_8960 >= reserve_13_0[0], "8960 MiB free fit the cache next to the dense weights");
+
+        // with both devices holding host experts the cache is split by the layer counts
+        const auto reserve_both = common_fit_llama_cache_reserve(2048*MiB, split_13_1, free_8192, both);
+        expect(reserve_both[0] > reserve_both[1], "the device with more layers takes more of the cache");
+        expect(reserve_both[0] + reserve_both[1] <= 2048*(int64_t)MiB,
+                "the split must not reserve more than the cache");
+
+        // without a tensor split the cache is split by the free memory
+        const std::vector<float> no_split = {0.0f, 0.0f};
+        const auto reserve_free = common_fit_llama_cache_reserve(2048*MiB, no_split, free_8192, both);
+        expect(reserve_free[0] == reserve_free[1],
+                "without a tensor split the cache is split by the free memory");
+
+        // a device that cannot cache experts takes nothing, even with a split of its own
+        const auto reserve_none = common_fit_llama_cache_reserve(2048*MiB, split_13_0, free_8192, {false, false});
+        expect(reserve_none[0] == 0 && reserve_none[1] == 0,
+                "without a device that can cache experts there is no reserve");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d MoE cache fit tests failed\n", failures);
         return 1;

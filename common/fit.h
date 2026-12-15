@@ -62,6 +62,24 @@ enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
 };
 
+// The llama-layer MoE cache takes one device buffer. At runtime the buffer is split among the
+// devices that have a layer with all of its experts in host memory, by the tensor split when it is
+// set and by the free memory otherwise (see llama_moe_cache in src/llama-moe-cache.cpp). The fit
+// has to reserve the same bytes on the same devices, or the cache does not fit when the context
+// is created.
+//
+//   cache_bytes:  the size of the cache buffer
+//   tensor_split: the per-device split, empty or all zero when it is not set
+//   free_bytes:   the per-device free memory, used when the split is not set
+//   can_cache:    the per-device flag: the device has a layer that the cache can hold
+//
+// Returns the bytes to reserve per device.
+std::vector<int64_t> common_fit_llama_cache_reserve(
+        size_t cache_bytes,
+        const std::vector<float> & tensor_split,
+        const std::vector<int64_t> & free_bytes,
+        const std::vector<bool> & can_cache);
+
 // Build the tensor buffer override list of a fit candidate: the user's own
 // overrides come first, the fit's own overrides after them. The list is
 // terminated with an empty pattern, the loader stops there.
