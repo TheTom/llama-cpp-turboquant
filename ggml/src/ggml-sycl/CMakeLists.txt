@@ -214,7 +214,8 @@ endif()
 
 option(GGML_SYCL_SCALAR_MMQ "Force scalar MMQ tile sizes (for B70 without XMX kernels)" OFF)
 if (GGML_SYCL_SCALAR_MMQ)
-    add_compile_definitions(GGML_SYCL_SCALAR_MMQ)
+    # Upstream now selects scalar tiles and removes the XMX batch limit with FORCE_MMQ.
+    add_compile_definitions(GGML_SYCL_SCALAR_MMQ GGML_SYCL_FORCE_MMQ)
 endif()
 
 option(GGML_SYCL_TURBO_QUANT "Enable dispatch to TurboQuant KV cache FA kernels" ON)
