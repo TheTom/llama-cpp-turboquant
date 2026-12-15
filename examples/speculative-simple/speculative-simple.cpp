@@ -77,6 +77,11 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> inp;
     inp = common_tokenize(ctx_tgt, params.prompt, true, true);
 
+    if (inp.empty()) {
+        LOG_ERR("%s: the prompt has no tokens\n", __func__);
+        return 1;
+    }
+
     if (llama_n_ctx(ctx_tgt) < (uint32_t) inp.size()) {
         LOG_ERR("%s: the prompt exceeds the context size (%d tokens, ctx %d)\n", __func__, (int) inp.size(), llama_n_ctx(ctx_tgt));
 
@@ -116,26 +121,31 @@ int main(int argc, char ** argv) {
     // init the speculator
     const auto & params_spec = params.speculative;
 
-    struct common_speculative * spec = nullptr;
+    common_speculative_ptr spec_owner;
     try {
-        spec = common_speculative_init(params.speculative, 1);
+        spec_owner.reset(common_speculative_init(params.speculative, 1));
     } catch (const std::exception & e) {
         LOG_ERR("%s: %s\n", __func__, e.what());
     }
 
+    auto * spec = spec_owner.get();
     if (spec == nullptr) {
         LOG_ERR("%s", "failed to initialize speculative decoding\n");
         return 1;
     }
 
     // eval the prompt on the target and feed it to the speculative implementation(s)
-    {
+    if (inp.size() > 1) {
         common_batch batch_prompt(ctx_tgt);
         for (size_t i = 0; i < inp.size() - 1; ++i) {
             batch_prompt.add(inp[i], i, seq_id, false);
         }
 
-        llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
+        const int32_t rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
+        if (rc != 0) {
+            LOG_ERR("%s: target prompt decode failed, ret = %d\n", __func__, rc);
+            return 1;
+        }
 
         if (!common_speculative_process(spec, batch_prompt)) {
             LOG_ERR("%s", "failed to process speculative prompt\n");
@@ -233,14 +243,17 @@ int main(int argc, char ** argv) {
                 batch_tgt.add(draft[i], n_past + i, seq_id, true);
             }
 
-
-            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            const int32_t rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            if (rc != 0) {
+                LOG_ERR("%s: target decode failed, ret = %d\n", __func__, rc);
+                return 1;
+            }
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
         if (!common_speculative_process(spec, batch_tgt)) {
             LOG_ERR("%s", "failed to process speculative batch\n");
-            break;
+            return 1;
         }
 
         // only save the sampler sampler state if we use checkpoints
@@ -370,7 +383,7 @@ int main(int argc, char ** argv) {
     common_perf_print(ctx_tgt, smpl.get());
 
 
-    common_speculative_free(spec);
+    spec_owner.reset();
 
     llama_backend_free();
 
