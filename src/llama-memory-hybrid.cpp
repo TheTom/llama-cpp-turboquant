@@ -25,15 +25,12 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-                     bool   gdn_replay_req,
+                     bool   rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr,
-                     size_t kv_stream_stage_bytes,
-                     void * kv_stream_phase_arena,
-                     size_t kv_stream_maximum_pool_bytes) :
+    const layer_filter_cb & filter_recr) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -53,12 +50,7 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr,
-        "",
-        false,
-        kv_stream_stage_bytes,
-        kv_stream_phase_arena,
-        kv_stream_maximum_pool_bytes
+        nullptr
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -69,7 +61,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_size,
         n_seq_max,
         n_rs_seq,
-        gdn_replay_req,
+        rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr

@@ -94,7 +94,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 
     // need_f16_K = need_f16_V = false: launch_fattn does NOT convert turbo bytes to f16;
     // the kernel receives raw quantized KV + the true byte pitch. stream_k = true.
-    launch_fattn<DV, ncols1, ncols2>
+    // T_K_stride/T_V_stride = char: the turbo KV rows are a RAW BYTE pitch, not an element pitch
+    launch_fattn<DV, ncols1, ncols2, char, char>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
 }
