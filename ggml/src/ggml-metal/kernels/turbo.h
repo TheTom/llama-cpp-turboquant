@@ -87,7 +87,7 @@ static void turbo_rotate_forward(thread float * x, constant float * s1, constant
 }
 
 // --- Inverse rotation: signs2 -> FWHT -> signs1 (FWHT is its own inverse) ---
-static void turbo_rotate_inverse(thread float * x, constant float * s1, constant float * s2) {
+inline void turbo_rotate_inverse(thread float * x, constant float * s1, constant float * s2) {
     for (int i = 0; i < 128; i++) x[i] *= s2[i];
     turbo_fwht_128(x);
     for (int i = 0; i < 128; i++) x[i] *= s1[i];
@@ -146,7 +146,7 @@ constant half turbo_centroids_2bit_h[4] = {
 
 // Quantize 32 elements into one block_turbo2_0 (NO rotation - rotation happens
 // at the 128-element group level in kernel_set_rows_turbo)
-void quantize_turbo2_0(device const float * src, device block_turbo2_0 & dst) {
+inline void quantize_turbo2_0(device const float * src, device block_turbo2_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float norm_sq = 0.0f;
     for (int j = 0; j < QK_TURBO2; j++) norm_sq += src[j] * src[j];
@@ -170,7 +170,7 @@ void quantize_turbo2_0(device const float * src, device block_turbo2_0 & dst) {
 
 // Quantize 32 elements into one block_turbo3_0 (NO rotation - rotation happens
 // at the 128-element group level in kernel_set_rows_turbo)
-void quantize_turbo3_0(device const float * src, device block_turbo3_0 & dst) {
+inline void quantize_turbo3_0(device const float * src, device block_turbo3_0 & dst) {
 #pragma METAL fp math_mode(safe)
     // Compute norm for this 32-element sub-block
     float norm_sq = 0.0f;
@@ -202,7 +202,7 @@ void quantize_turbo3_0(device const float * src, device block_turbo3_0 & dst) {
     }
 }
 
-void quantize_turbo4_0(device const float * src, device block_turbo4_0 & dst) {
+inline void quantize_turbo4_0(device const float * src, device block_turbo4_0 & dst) {
 #pragma METAL fp math_mode(safe)
     // 4-bit PolarQuant: normalize -> rotate -> quantize to 16 centroids -> nibble pack
     float norm_sq = 0.0f;
