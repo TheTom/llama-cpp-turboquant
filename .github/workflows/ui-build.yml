@@ -3,62 +3,46 @@ name: UI Build
 on:
   workflow_call:
     inputs:
-      ui_version:
-        description: 'Version string embedded in build.json (e.g. b1234); defaults to b<commit-count>'
+      hf_ui_version:
+        description: 'Version string for version.json (e.g. 12345)'
         required: false
         type: string
 
-cache-mode: none
-permissions:
-  actions: write
-  contents: read
-
 jobs:
   build:
-    runs-on: ubuntu-26.04-arm
+    runs-on: ubuntu-slim
+    env:
+      BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Resolve UI version
-        id: version
-        run: |
-          version="${{ inputs.ui_version }}"
-          if [ -z "$version" ]; then
-            version="b$(git rev-list --count HEAD)"
-          fi
-          echo "ui_version=${version}" >> $GITHUB_OUTPUT
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: "24"
-          # cache: "npm"
-          # cache-dependency-path: "ui/apps/chat/package-lock.json"
-          package-manager-cache: false
+          cache: "npm"
+          cache-dependency-path: "tools/ui/package-lock.json"
 
       - name: Install dependencies
         run: npm ci
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Build application
         env:
-          LLAMA_BUILD_NUMBER: ${{ steps.version.outputs.ui_version }}
-          # the UI that the releases and the prebuilt download are made of has the Hugging Face lib
-          VITE_PUBLIC_HUGGING_FACE: "true"
+          HF_UI_VERSION: ${{ inputs.hf_ui_version || '' }}
+          LLAMA_BUILD_NUMBER: ${{ inputs.hf_ui_version || 'b0000' }}
         run: npm run build
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Run PWA unit tests (versioned build output)
         run: npx vitest --project=unit --run tests/unit/pwa.spec.ts
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Upload built UI
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v6
         with:
-          name: llama-ui.zip
-          path: ui/apps/chat/dist/
+          name: ui-build
+          path: tools/ui/dist/
           retention-days: 1

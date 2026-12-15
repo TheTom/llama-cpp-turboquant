@@ -17,11 +17,7 @@ on:
     paths: [
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
-      'ui/apps/chat/**.*',
-      'ui/lib/ui/**.*',
-      'ui/lib/voice/**.*',
-      'ui/lib/harness/**.*',
-      'ui/lib/huggingface/**.*',
+      'tools/ui/**.*',
       'tools/server/tests/**.*'
     ]
   pull_request:
@@ -29,18 +25,9 @@ on:
     paths: [
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
-      'ui/apps/chat/**.*',
-      'ui/lib/ui/**.*',
-      'ui/lib/voice/**.*',
-      'ui/lib/harness/**.*',
-      'ui/lib/huggingface/**.*',
+      'tools/ui/**.*',
       'tools/server/tests/**.*'
     ]
-
-cache-mode: none
-permissions:
-  actions: read
-  contents: read
 
 env:
   LLAMA_ARG_LOG_COLORS: 1
@@ -56,9 +43,6 @@ jobs:
   ui-build:
     name: Build static output
     uses: ./.github/workflows/ui-build-self-hosted.yml
-    permissions:
-      actions: write
-      contents: read
 
   ui-checks:
     name: Checks
@@ -75,33 +59,33 @@ jobs:
       - name: Install dependencies
         id: setup
         run: npm ci
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
         with:
-          name: llama-ui.zip
-          path: ui/apps/chat/dist/
+          name: ui-build
+          path: tools/ui/dist/
 
       - name: Run type checking
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run check
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Run linting
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run lint
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Run Client tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:client
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Run Unit tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:unit
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
   e2e-tests:
     name: E2E Tests
@@ -117,28 +101,25 @@ jobs:
       - name: Install dependencies
         id: setup
         run: npm ci
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
         with:
-          name: llama-ui.zip
-          path: ui/apps/chat/dist/
+          name: ui-build
+          path: tools/ui/dist/
 
       - name: Build Storybook
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run build-storybook
-        working-directory: ui/apps/chat
-        env:
-          # its stories show the Hugging Face lib
-          VITE_PUBLIC_HUGGING_FACE: "true"
+        working-directory: tools/ui
 
       - name: Run UI tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:ui -- --testTimeout=60000
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
 
       - name: Run E2E tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:e2e
-        working-directory: ui/apps/chat
+        working-directory: tools/ui
