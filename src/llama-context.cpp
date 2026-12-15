@@ -8,8 +8,15 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-msa.h"
 #include "llama-kv-stream-config.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-moe-cache-backend.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -34,8 +41,15 @@
 static void llama_verify_hadamard_graph(
         ggml_cgraph * gf,
         const llama_hadamard_rotations & rotations,
-        const llama_hadamard_rotations & inverses) {
-    const llama_hadamard_rotations & forward = rotations;
+        const llama_hadamard_rotations & inverses,
+        const llama_moe_cache * moe_cache) {
+    // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
+    llama_hadamard_rotations forward = rotations;
+    for (const auto & [w, t] : rotations) {
+        if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
+            forward.emplace(cached, t);
+        }
+    }
 
     auto unwrap = [](const ggml_tensor * t) {
         while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
@@ -804,7 +818,9 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 &&
+            llama_moe_cache_backend_mode(model, (llama_moe_cache_mode) cparams.moe_cache_mode,
+                                         cparams.moe_cache_budget_mib, backend_ptrs) == GGML_MOE_CACHE_MODE_OFF;
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -830,6 +846,10 @@ llama_context::llama_context(
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+        }
+
+        if (cparams.moe_cache_size > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
         sched_reserve();
@@ -984,97 +1004,6 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
-static bool llama_model_has_cacheable_moe_weights(const llama_model &                 model,
-                                                  llama_moe_cache_mode                mode,
-                                                  size_t                              budget_mib,
-                                                  const std::vector<ggml_backend_t> & backends) {
-    // Probe the provider that owns the model's backends; fall back to the
-    // thread's active provider (first registered).
-    ggml_moe_cache_api api = ggml_moe_cache_active();
-    for (ggml_backend_t backend : backends) {
-        if (!backend) {
-            continue;
-        }
-        const ggml_moe_cache_api owned =
-            ggml_moe_cache_get(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        if (owned.owner) {
-            api = owned;
-            break;
-        }
-    }
-    if (mode == LLAMA_MOE_CACHE_MODE_OFF) {
-        LLAMA_LOG_INFO("%s: MoE cache disabled (mode=off)\n", __func__);
-        return false;
-    }
-    if (!api.query_config || !api.query_device || !api.query_shape) {
-        LLAMA_LOG_INFO("%s: MoE cache disabled (no provider registered)\n", __func__);
-        return false;
-    }
-
-    ggml_moe_cache_config config    = {};
-    const int             automatic = mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED ? -1 : mode == LLAMA_MOE_CACHE_MODE_AUTO;
-    if (!api.query_config(automatic, budget_mib, &config)) {
-        LLAMA_LOG_INFO("%s: MoE cache disabled (provider query_config returned false)\n", __func__);
-        return false;
-    }
-
-    std::vector<int32_t> physical_devices;
-    size_t               min_expert_bytes = 0;
-    for (ggml_backend_t backend : backends) {
-        if (!backend) {
-            continue;
-        }
-        ggml_moe_cache_device_caps caps = {};
-        if (!api.query_device(ggml_backend_get_device(backend), &config, &caps) ||
-            std::find(physical_devices.begin(), physical_devices.end(), caps.physical_device) !=
-                physical_devices.end()) {
-            continue;
-        }
-        physical_devices.push_back(caps.physical_device);
-        min_expert_bytes = std::max(min_expert_bytes, caps.min_expert_bytes);
-    }
-    if ((int) physical_devices.size() < config.min_devices) {
-        LLAMA_LOG_INFO("%s: MoE cache disabled (eligible devices=%d, need=%d, min_cc=%d)\n", __func__,
-                       (int) physical_devices.size(), config.min_devices, config.min_compute_capability);
-        return false;
-    }
-
-    size_t largest_expert_bytes = 0;
-    for (const auto & entry : model.tensors_by_name) {
-        const std::string & name   = entry.first;
-        const ggml_tensor * tensor = entry.second;
-        if (!tensor || (name.find("_exps") == std::string::npos &&
-                        name.find("_chexps") == std::string::npos) ||
-            ggml_n_dims(tensor) != 3 || tensor->ne[0] <= 0 ||
-            tensor->ne[1] <= 0 || tensor->ne[2] <= 0) {
-            continue;
-        }
-        largest_expert_bytes = std::max(largest_expert_bytes, tensor->nb[2]);
-        if (tensor->nb[2] < min_expert_bytes) {
-            continue;
-        }
-
-        ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-        if (!buffer || !ggml_backend_buffer_is_host(buffer) ||
-            ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-            continue;
-        }
-
-        ggml_moe_cache_shape_caps shape = {};
-        if (api.query_shape(tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->nb[2], &shape)) {
-            const size_t slab_bytes = std::max(shape.pool_bytes, config.minimum_slab_bytes);
-            if (config.budget_bytes > 0 &&
-                (shape.scratch_bytes > config.budget_bytes || slab_bytes > config.budget_bytes - shape.scratch_bytes)) {
-                continue;
-            }
-            return true;
-        }
-    }
-    LLAMA_LOG_INFO("%s: MoE cache disabled (no cacheable expert tensors found; largest expert slab=%zu KiB, minimum=%zu KiB)\n",
-            __func__, largest_expert_bytes >> 10, min_expert_bytes >> 10);
-    return false;
-}
-
 bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) {
     auto & arena = kv_stream_phase_arena;
     if (!arena.configured) {
@@ -1222,26 +1151,22 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
-    const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
-        model, (llama_moe_cache_mode) cparams.moe_cache_mode, cparams.moe_cache_budget_mib, backend_ptrs);
-    const ggml_moe_cache_mode moe_cache_mode =
-        moe_cache_eligible ? (ggml_moe_cache_mode) cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF;
-    const char * moe_cache_requested = "provider";
-    switch (cparams.moe_cache_mode) {
-        case LLAMA_MOE_CACHE_MODE_OFF:
-            moe_cache_requested = "off";
-            break;
-        case LLAMA_MOE_CACHE_MODE_AUTO:
-            moe_cache_requested = "auto";
-            break;
-        case LLAMA_MOE_CACHE_MODE_ON:
-            moe_cache_requested = "on";
-            break;
-        case LLAMA_MOE_CACHE_MODE_UNSPECIFIED:
-            break;
+    // The two MoE expert caches are mutually exclusive. The llama-layer cache
+    // (moe_cache_size) copies the experts into a device buffer, the backend-layer cache
+    // keeps them in host memory and dispatches the hits to the GPU.
+    const bool moe_cache_llama_layer = cparams.moe_cache_size > 0;
+
+    const ggml_moe_cache_mode moe_cache_mode = moe_cache_llama_layer ? GGML_MOE_CACHE_MODE_OFF :
+        (ggml_moe_cache_mode) llama_moe_cache_backend_mode(
+            model, (llama_moe_cache_mode) cparams.moe_cache_mode, cparams.moe_cache_budget_mib, backend_ptrs);
+
+    if (moe_cache_llama_layer) {
+        LLAMA_LOG_INFO("%s: the llama-layer MoE cache is enabled, the backend-layer cache is off\n", __func__);
+    } else {
+        const char * requested = llama_moe_cache_backend_mode_name((llama_moe_cache_mode) cparams.moe_cache_mode);
+        LLAMA_LOG_INFO("%s: MoE cache requested=%s resolved=%s\n", __func__, requested,
+                       moe_cache_mode == GGML_MOE_CACHE_MODE_OFF ? "off" : requested);
     }
-    LLAMA_LOG_INFO("%s: MoE cache requested=%s resolved=%s\n", __func__, moe_cache_requested,
-                   moe_cache_eligible ? moe_cache_requested : "off");
     ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -1381,7 +1306,9 @@ void llama_context::sched_reserve() {
         kv_stream_phase_arena.max_nodes        = max_nodes;
         kv_stream_phase_arena.configured       = true;
 
-        // the compute buffer of the arena backend must live inside the arena
+        // Retire the measurement scheduler. Its buffer types predate the arena,
+        // and a live scheduler would make the first prefill switch a no-op.
+        sched.reset();
         backend_buft[backend_index] = kv_stream_phase_arena.buffer_type;
         if (!kv_stream_switch_phase(false, 0)) {
             throw std::runtime_error("failed to activate shared CUDA arena prefill phase");
@@ -1610,6 +1537,58 @@ uint32_t llama_context::n_threads_batch() const {
 
 llama_memory_t llama_context::get_memory() const {
     return memory.get();
+}
+
+// fork: query attention storage after automatic type selection, excluding recurrent and indexer state.
+static ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool want_k) {
+    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    } else if (const auto * hybrid_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        mem = hybrid_iswa->get_mem_attn();
+    }
+
+    const llama_kv_cache * base = nullptr;
+    const llama_kv_cache * swa  = nullptr;
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+        base = iswa->get_base();
+        swa  = iswa->get_swa();
+    } else if (const auto * dsa_iswa = dynamic_cast<const llama_kv_cache_dsa_iswa *>(mem)) {
+        base = dsa_iswa->get_dsa()->get_mla();
+        swa  = dsa_iswa->get_swa();
+    } else if (const auto * dsa = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
+        base = dsa->get_mla();
+    } else if (const auto * msa = dynamic_cast<const llama_kv_cache_msa *>(mem)) {
+        base = msa->get_base();
+    } else {
+        base = dynamic_cast<const llama_kv_cache *>(mem);
+    }
+
+    // Layer-adaptive caches can have different types even within one attention cache.
+    ggml_type type = GGML_TYPE_COUNT;
+    for (const auto * cache : { base, swa }) {
+        if (!cache) {
+            continue;
+        }
+        for (uint32_t il : cache->get_layer_ids()) {
+            const ggml_tensor * tensor = want_k ? cache->get_k_storage(il) : cache->get_v_storage(il);
+            if (!tensor && !want_k) {
+                tensor = cache->get_k_storage(il); // MLA stores V as a view of K
+            }
+            if (!tensor || (type != GGML_TYPE_COUNT && tensor->type != type)) {
+                return GGML_TYPE_COUNT;
+            }
+            type = tensor->type;
+        }
+    }
+    return type;
+}
+
+ggml_type llama_context::get_kv_type_k() const {
+    return llama_memory_get_kv_type(memory.get(), true);
+}
+
+ggml_type llama_context::get_kv_type_v() const {
+    return llama_memory_get_kv_type(memory.get(), false);
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -1989,6 +1968,17 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
 
     cparams.n_threads       = n_threads;
     cparams.n_threads_batch = n_threads_batch;
+}
+
+void llama_context::set_decode_phase(enum llama_decode_phase phase) {
+    switch (phase) {
+        case LLAMA_DECODE_PHASE_AUTOMATIC:
+        case LLAMA_DECODE_PHASE_PROMPT:
+        case LLAMA_DECODE_PHASE_GENERATION:
+            decode_phase = phase;
+            return;
+    }
+    decode_phase = LLAMA_DECODE_PHASE_AUTOMATIC;
 }
 
 void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
@@ -3717,7 +3707,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv);
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
         hadamard_verified = true;
     }
 
@@ -3770,6 +3760,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
+        /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3835,6 +3826,11 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    // the slot maps of the MoE cache
+    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+        return true;
+    }
+
     auto & st = lctx->copy_experts;
 
     // the ids must be computed before the split starts, so only the first node of the split is considered
@@ -3888,10 +3884,25 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             last++;
         }
 
+        // the experts in the MoE cache are copied from device memory, the others are uploaded
+        int64_t next = first;
+        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+            if (n == 0) {
+                e++;
+                continue;
+            }
+            if (next < e) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            }
+            e   += n;
+            next = e;
+        }
+
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = first*expert_size;
+        const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - first)*expert_size + padding;
+        const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
@@ -4813,6 +4824,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (moe_cache) {
+        for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -5100,6 +5116,8 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_mode              =*/ LLAMA_MOE_CACHE_MODE_UNSPECIFIED,
         /*.moe_cache_budget_mib        =*/ 0,
+        /*.moe_cache_size              =*/ 0,
+        /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5325,6 +5343,10 @@ void llama_set_n_threads(llama_context * ctx, int32_t n_threads, int32_t n_threa
     ctx->set_n_threads(n_threads, n_threads_batch);
 }
 
+void llama_set_decode_phase(llama_context * ctx, enum llama_decode_phase phase) {
+    ctx->set_decode_phase(phase);
+}
+
 int32_t llama_n_threads(llama_context * ctx) {
     return ctx->n_threads();
 }
@@ -5437,6 +5459,10 @@ bool llama_model_supports_mtp_chain(const llama_model * model) {
     return model != nullptr && model->arch == LLM_ARCH_QWEN35;
 }
 
+bool llama_model_uses_shared_position_draft(const llama_model * model) {
+    return model != nullptr && model->arch == LLM_ARCH_GEMMA4_ASSISTANT;
+}
+
 void llama_set_mtp_chain(llama_context * ctx, bool value) {
     ctx->set_mtp_chain(value);
 }
@@ -5447,6 +5473,14 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+ggml_type llama_get_kv_cache_type_k(const llama_context * ctx) {
+    return ctx ? ctx->get_kv_type_k() : GGML_TYPE_COUNT;
+}
+
+ggml_type llama_get_kv_cache_type_v(const llama_context * ctx) {
+    return ctx ? ctx->get_kv_type_v() : GGML_TYPE_COUNT;
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {

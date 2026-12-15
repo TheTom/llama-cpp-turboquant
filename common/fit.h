@@ -8,6 +8,11 @@
 #include <vector>
 
 struct common_moe_cache_params;
+struct common_params;
+
+// fork: pin the shared draft weights before fitting, so the estimate and the load use the same device
+bool common_fit_has_shared_draft(const common_params & params);
+void common_fit_prepare_shared_draft(common_params & params);
 
 // the routed expert tensor pattern used to move the expert weights to the host
 const char * common_moe_cache_tensor_override_pattern();
@@ -78,6 +83,7 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool needs_parent = false; // the draft reads the target's embedding or output tensors
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -140,8 +146,6 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
                            uint32_t * n_ctx_train,
                            uint32_t * n_ctx,
                      ggml_log_level   log_level);
-
-struct common_params;
 
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);

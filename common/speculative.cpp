@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "fit.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -38,6 +39,12 @@
 static bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params) {
     const char * env = getenv("LLAMA_SPEC_CHAIN");
     return params.chain || (env != nullptr && std::strcmp(env, "0") != 0);
+}
+
+static bool common_speculative_has_mtp(const common_params_speculative & params) {
+    return std::any_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
+        return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+    });
 }
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1979,6 +1986,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     //   neither (qwen35 / qwen35moe): a single trained MTP head.
     int32_t n_mtp_layers  = 1;
     bool    is_mem_shared = false;   // gemma4
+    bool    same_position_draft = false;
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
     bool    chain_graph   = false;   // one decode drafts all tokens, the in-graph argmax feeds the next step
 
@@ -2052,6 +2060,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params);
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        same_position_draft = is_mem_shared && llama_model_uses_shared_position_draft(llama_get_model(ctx_dft));
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
         chain_graph   = !is_mem_shared && !chain_heads && chain_enabled &&
                         llama_model_supports_mtp_chain(llama_get_model(ctx_dft));
@@ -2541,8 +2550,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         batch.set_embd_state(idx, { chain_h[seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
                         i_last[seq_id] = idx;
                     }
-                } else if (is_mem_shared) {
-                    // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
+                } else if (same_position_draft) {
+                    // fork: only Gemma4 assistants use the same position for all draft tokens
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
@@ -3362,7 +3371,18 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // (the device list is null-terminated, so a single device means size 2)
         const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
                 [](ggml_backend_dev_t d) { return d != nullptr; });
-        if (n_devs == 1) {
+        if (common_fit_has_shared_draft(params) && !params_spec.devices.empty()) {
+            // fork: the context adds the target's backends for shared tensors independently of draft weight placement
+            result.main_gpu = 0;
+            result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            if (n_devs == 0) {
+                result.n_gpu_layers = 0;
+            }
+            if (n_devs <= 1) {
+                std::fill(std::begin(result.tensor_split), std::end(result.tensor_split), 0.0f);
+                result.tensor_split[0] = n_devs == 1 ? 1.0f : 0.0f;
+            }
+        } else if (n_devs == 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 
@@ -3374,6 +3394,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
+    // fork: only the target cache owns the block streaming arena
+    result.kv_stream_arena_mib = 0;
+    if (params.moe_cache_size > 0) {
+        // The llama-layer expert cache budget belongs to the target.
+        result.moe_cache_size = 0;
+        result.moe_cache_cpu_share = 0.0f;
+        result.moe_cache.mode = COMMON_MOE_CACHE_MODE_OFF;
+        result.moe_cache.mode_explicit = true;
+        result.moe_cache.fit_selected = false;
+    }
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
@@ -3392,11 +3422,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
-    if (has_block_draft) {
-        // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+    const bool chain_mtp = common_speculative_has_mtp(params.speculative) && common_speculative_mtp_chain_enabled(params_spec);
+    if (has_block_draft || chain_mtp) {
+        // fork: chained MTP emits n_max rows in one decode. Block drafts also reserve an anchor row for DFlash.
+        const int64_t per_seq = std::max<int64_t>(1, (int64_t) params_spec.n_max + (has_block_draft ? 1 : 0));
+        if (per_seq > INT32_MAX / std::max(1, params.n_parallel)) {
+            throw std::invalid_argument("too many draft outputs for the requested parallelism");
+        }
         result.n_outputs_max = params.n_parallel * per_seq;
-        if (params_spec.backend_sampling) {
+        if (params_spec.backend_sampling || chain_mtp) {
             result.n_outputs_max_per_seq = per_seq;
         }
     }
@@ -3419,12 +3453,7 @@ common_speculative_init_result::common_speculative_init_result(
     llama_context * ctx_tgt) :
     pimpl(new impl{}) {
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp = std::find(params.speculative.types.begin(),
-                                    params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
-                          std::find(params.speculative.types.begin(),
-                                    params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    const bool spec_mtp = common_speculative_has_mtp(params.speculative);
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);

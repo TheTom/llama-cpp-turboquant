@@ -252,7 +252,10 @@ llama_kv_cache::llama_kv_cache(
     const uint32_t n_layer = hparams.n_layer_all;
 
     auto check_set_rows_support = [](ggml_backend_dev_t dev, ggml_type type, int64_t ne0, int64_t ne1, const char * kv) {
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        // Accelerate and other CPU helpers use host buffers. SET_ROWS runs on the CPU.
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
+             ggml_backend_dev_buffer_type(dev) == ggml_backend_cpu_buffer_type())) {
             return;
         }
         ggml_init_params params = {

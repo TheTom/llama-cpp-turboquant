@@ -465,6 +465,7 @@ struct cmd_params {
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
+    bool                             moe_cache_explicit;
     bool                             n_gen_warmup_explicit;
     bool                             repack_explicit;
     output_formats                   output_format;
@@ -515,6 +516,7 @@ static const cmd_params cmd_params_defaults = {
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
+    /* moe_cache_explicit   */ false,
     /* n_gen_warmup_explicit*/ false,
     /* repack_explicit      */ false,
     /* output_format        */ MARKDOWN,
@@ -629,6 +631,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.no_warmup            = cmd_params_defaults.no_warmup;
     params.offline              = cmd_params_defaults.offline;
     params.n_gen_warmup         = cmd_params_defaults.n_gen_warmup;
+    params.moe_cache_explicit    = cmd_params_defaults.moe_cache_explicit;
     params.n_gen_warmup_explicit = cmd_params_defaults.n_gen_warmup_explicit;
     params.repack_explicit      = cmd_params_defaults.repack_explicit;
 
@@ -848,6 +851,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     for (const auto & value : string_split<std::string>(argv[i], split_delim)) {
                         params.moe_cache.push_back(parse_moe_cache_mode(value));
                     }
+                    params.moe_cache_explicit = true;
                 } catch (const std::invalid_argument & e) {
                     fprintf(stderr, "error: %s\n", e.what());
                     invalid_param = true;
@@ -1695,8 +1699,11 @@ struct test {
         cpu_mask       = inst.cpu_mask;
         cpu_strict     = inst.cpu_strict;
         poll           = inst.poll;
-        type_k         = inst.type_k;
-        type_v         = inst.type_v;
+        // fork: automatic asymmetry can upgrade K to q8_0. Mixed caches have no single effective type.
+        const ggml_type eff_type_k = llama_get_kv_cache_type_k(ctx);
+        const ggml_type eff_type_v = llama_get_kv_cache_type_v(ctx);
+        type_k         = eff_type_k != GGML_TYPE_COUNT ? eff_type_k : inst.type_k;
+        type_v         = eff_type_v != GGML_TYPE_COUNT ? eff_type_v : inst.type_v;
         n_gpu_layers   = inst.n_gpu_layers;
         n_cpu_moe      = inst.n_cpu_moe;
         moe_cache      = inst.moe_cache;
@@ -1724,8 +1731,6 @@ struct test {
         time_t t       = time(NULL);
         std::strftime(buf, sizeof(buf), "%FT%TZ", gmtime(&t));
         test_time = buf;
-
-        (void) ctx;
     }
 
     uint64_t avg_ns() const { return ::avg(samples_ns); }
@@ -2166,7 +2171,7 @@ struct markdown_printer : public printer {
         if (params.n_cpu_moe.size() > 1 || params.n_cpu_moe != cmd_params_defaults.n_cpu_moe) {
             fields.emplace_back("n_cpu_moe");
         }
-        if (params.moe_cache.size() > 1 || params.moe_cache != cmd_params_defaults.moe_cache) {
+        if (params.moe_cache_explicit || params.moe_cache.size() > 1 || params.moe_cache != cmd_params_defaults.moe_cache) {
             fields.emplace_back("moe_cache");
         }
         const bool fitting =
@@ -2381,7 +2386,17 @@ struct ctx_state {
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
-static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+// fork: use separate deterministic streams for warmup, depth, prompt and generation.
+static llama_token bench_random_token(uint64_t & state, int32_t n_vocab) {
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t value = state;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return (llama_token) (value % (uint32_t) n_vocab);
+}
+
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads, uint64_t seed) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2394,9 +2409,9 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
 
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : bench_random_token(seed, n_vocab);
         for (int i = 1; i < n_tokens; i++) {
-            tokens[i] = std::rand() % n_vocab;
+            tokens[i] = bench_random_token(seed, n_vocab);
         }
         common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -2411,14 +2426,14 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     return true;
 }
 
-static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
+static bool test_gen(llama_context * ctx, int n_gen, int n_threads, uint64_t seed) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
     const llama_vocab * vocab   = llama_model_get_vocab(model);
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
-    llama_token token = llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+    llama_token token = llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : bench_random_token(seed, n_vocab);
 
     common_batch batch(ctx);
     llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
@@ -2432,7 +2447,7 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
             return false;
         }
         llama_synchronize(ctx);
-        token = std::rand() % n_vocab;
+        token = bench_random_token(seed, n_vocab);
     }
     return true;
 }
@@ -2656,8 +2671,8 @@ int llama_bench(int argc, char ** argv) {
                 if (params.progress) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup prompt run\n", params_idx, params_count);
                 }
-                //test_prompt(ctx, std::min(t.n_batch, std::min(t.n_prompt, 32)), 0, t.n_batch, t.n_threads);
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads,
+                                       0x6a09e667f3bcc909ULL ^ (uint64_t) t.n_prompt);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt warmup\n", __func__);
                     llama_free(ctx);
@@ -2670,7 +2685,8 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup generation run (%d tokens)\n",
                             params_idx, params_count, t.n_gen_warmup);
                 }
-                bool res = test_gen(ctx, t.n_gen_warmup, t.n_threads);
+                bool res = test_gen(ctx, t.n_gen_warmup, t.n_threads,
+                                    0xbb67ae8584caa73bULL ^ (uint64_t) t.n_gen_warmup);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen warmup\n", __func__);
                     llama_free(ctx);
@@ -2703,7 +2719,8 @@ int llama_bench(int argc, char ** argv) {
                         fprintf(stderr, "llama-bench: benchmark %d/%zu: depth run %d/%d\n", params_idx, params_count,
                                 i + 1, params.reps);
                     }
-                    bool res = test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads);
+                    bool res = test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads,
+                                           0x3c6ef372fe94f82bULL ^ (uint64_t) t.n_depth);
                     if (!res) {
                         fprintf(stderr, "%s: error: failed to run depth\n", __func__);
                         llama_free(ctx);
@@ -2733,7 +2750,8 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: prompt run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads,
+                                       0xa54ff53a5f1d36f1ULL ^ (uint64_t) i);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt\n", __func__);
                     llama_free(ctx);
@@ -2746,7 +2764,8 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: generation run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_gen(ctx, t.n_gen, t.n_threads);
+                bool res = test_gen(ctx, t.n_gen, t.n_threads,
+                                    0x510e527fade682d1ULL ^ (uint64_t) i);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen\n", __func__);
                     llama_free(ctx);

@@ -451,6 +451,7 @@ struct server_slot {
         generated      = {};
         has_new_line   = false;
         truncated      = false;
+        prompt_checkpoint_restored = false;
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
@@ -1112,6 +1113,7 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    std::unique_ptr<common_params> params_load;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -1247,13 +1249,13 @@ private:
 
         const bool is_resume = sleeping;
 
-        params_base = params;
+        params_base = is_resume && params_load ? *params_load : params;
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
-        const bool has_mmproj = !params.mmproj.path.empty();
-        const bool has_draft = params.speculative.has_dft();
+        const bool has_mmproj = !params_base.mmproj.path.empty();
+        const bool has_draft = params_base.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end()
@@ -1261,6 +1263,15 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+
+        // fork: on wake, repeat selection and fit from the original placement request
+        if (!is_resume) {
+            params_load.reset();
+            if (spec_mtp || common_fit_has_shared_draft(params_base)) {
+                params_load = std::make_unique<common_params>(params);
+            }
+        }
+        common_fit_prepare_shared_draft(params_base);
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1310,8 +1321,8 @@ private:
         }
 
         // optionally fit mmproj memory usage
-        // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        // only add the margin when starting from the original request
+        if (has_mmproj && params_base.fit_params && (!is_resume || params_load)) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {

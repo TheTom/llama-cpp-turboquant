@@ -1169,7 +1169,7 @@ def test_anthropic_thinking_with_reasoning_model(stream):
 
 # Output config / reasoning effort tests
 
-def test_anthropic_output_config_effort():
+def test_anthropic_output_config_effort_accepted():
     """Test that output_config.effort is accepted"""
     server.start()
 

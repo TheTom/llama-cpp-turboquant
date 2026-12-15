@@ -1006,8 +1006,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     }
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
-        ctx_params.moe_cache_mode       = LLAMA_MOE_CACHE_MODE_ON;
-        ctx_params.moe_cache_budget_mib = std::max<size_t>(1, moe_cache_size / (1024*1024));
+        ctx_params.moe_cache_size = moe_cache_size;
         ctx_params.n_ubatch = 2;
     }
 

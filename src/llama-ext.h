@@ -198,4 +198,6 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 // chained MTP drafting: the draft rows after the first one take their inputs from the
 // previous row's in-graph argmax, so one decode drafts n_tokens tokens
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
+// Only a Gemma 4 assistant shares one target position across draft steps.
+LLAMA_API bool llama_model_uses_shared_position_draft(const struct llama_model * model);
 LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, bool value);

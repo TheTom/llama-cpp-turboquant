@@ -1,6 +1,9 @@
+#include "common.h"
 #include "fit.h"
+#include "speculative.h"
 
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +32,59 @@ static common_moe_cache_fit_shape_input shape(
 
 int main() {
     constexpr size_t MiB = 1024*1024;
+
+    {
+        size_t free_bytes[] = {4*MiB, 12*MiB, 8*MiB};
+        ggml_backend_device devices[3] = {};
+        for (size_t i = 0; i < 3; ++i) {
+            devices[i].context = &free_bytes[i];
+            devices[i].iface.get_name = [](ggml_backend_dev_t) { return "test"; };
+            devices[i].iface.get_memory = [](ggml_backend_dev_t dev, size_t * free, size_t * total) {
+                *free = *total = *static_cast<size_t *>(dev->context);
+            };
+        }
+
+        common_params params;
+        params.devices = {&devices[0], &devices[1], &devices[2], nullptr};
+        params.main_gpu = 1;
+        params.speculative.draft.mparams.path = "draft.gguf";
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK};
+        common_fit_prepare_shared_draft(params);
+        free_bytes[0] = 16*MiB;
+        common_fit_prepare_shared_draft(params);
+        const auto draft = common_base_params_to_speculative(params);
+        expect(draft.devices == std::vector<ggml_backend_dev_t>{&devices[2], nullptr},
+                "DSpark should pin the freest non-main GPU before fitting and keep it for the load");
+        expect(draft.main_gpu == 0 && draft.tensor_split[0] == 1.0f && draft.tensor_split[1] == 0.0f,
+                "the single draft device should receive the full weight split");
+
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
+        params.speculative.draft.devices = {nullptr};
+        common_fit_prepare_shared_draft(params);
+        const auto cpu = common_base_params_to_speculative(params);
+        expect(cpu.devices == std::vector<ggml_backend_dev_t>{nullptr} && cpu.n_gpu_layers == 0,
+                "explicit CPU draft placement should keep the weights on the CPU");
+
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE};
+        params.speculative.draft.devices.clear();
+        common_fit_prepare_shared_draft(params);
+        expect(common_base_params_to_speculative(params).devices == params.devices,
+                "an ordinary draft should inherit the target devices");
+    }
+
+    {
+        common_params params;
+        params.moe_cache_size = 4*MiB;
+        params.moe_cache_cpu_share = 0.25f;
+        const auto target = common_context_params_to_llama(params);
+        const auto draft = common_context_params_to_llama(common_base_params_to_speculative(params));
+        expect(target.moe_cache_size == 4*MiB && target.moe_cache_cpu_share == 0.25f,
+                "the target should keep its llama-layer expert cache");
+        expect(draft.moe_cache_size == 0 && draft.moe_cache_cpu_share == 0.0f,
+                "the draft should not allocate a second llama-layer expert cache");
+        expect(target.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF && draft.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF,
+                "the backend cache should stay off when the llama-layer cache is selected");
+    }
 
     const std::vector<common_moe_cache_fit_shape_input> one_pool = {
         shape(GGML_TYPE_Q4_0, MiB, 128*MiB, MiB/4, MiB),

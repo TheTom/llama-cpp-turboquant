@@ -1286,13 +1286,16 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.needs_parent =*/ has_draft && common_fit_has_shared_draft(params),
     };
 
     const common_params_fit_status fit_status = common_fit_params(
             params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
-            moe_cache_fit ? &params.moe_cache : nullptr,
+            // the llama-layer MoE cache and the backend-layer one are mutually
+            // exclusive, so the fit must not plan for the backend-layer one
+            params.moe_cache_size > 0 ? nullptr : (moe_cache_fit ? &params.moe_cache : nullptr),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
             has_draft || spec_mtp ? &extra : nullptr,
@@ -1325,7 +1328,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // proves does not hold once the draft model is loaded next to the main one
     common_fit_apply(params, mparams, cparams, /* moe_cache_fit = */ true);
 
-    if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
+    if (params.moe_cache_size > 0) {
+        // the llama-layer MoE cache is enabled, the backend-layer one is off
+        params.moe_cache.mode = COMMON_MOE_CACHE_MODE_OFF;
+        params.moe_cache.fit_selected = false;
+        COM_INF("%s", "MoE cache: the llama-layer cache is enabled, the backend-layer cache is off\n");
+    } else if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
         const char * mode = params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF ? "off" :
             params.moe_cache.mode == COMMON_MOE_CACHE_MODE_AUTO ? "auto" :
             params.moe_cache.mode == COMMON_MOE_CACHE_MODE_SOFT ? "soft" : "on";
@@ -1847,7 +1855,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
     cparams.kv_stream_arena_mib = params.kv_stream_arena_mib;
 
-    if (params.moe_cache.mode_explicit) {
+    if (params.moe_cache_size > 0) {
+        // the llama-layer MoE cache is enabled, the backend-layer one is off
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+    } else if (params.moe_cache.mode_explicit) {
         switch (params.moe_cache.mode) {
             case COMMON_MOE_CACHE_MODE_OFF:
                 cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
@@ -1862,6 +1873,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         }
     }
     cparams.moe_cache_budget_mib = params.moe_cache.budget_mib;
+
+    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     return cparams;
 }

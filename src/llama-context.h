@@ -7,6 +7,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -352,6 +353,9 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+
+    // the upstream llama-layer MoE expert cache, null when disabled
+    llama_moe_cache_ptr moe_cache;
 
     struct kv_stream_phase_arena_owner {
         struct layout {

@@ -101,6 +101,14 @@ bool common_arg::is_exclude(enum llama_example ex) {
     return excludes.find(ex) != excludes.end();
 }
 
+// fork: prefer the upstream name if both lazy-loading variables are present
+static const char * common_arg_env_name(const char * env) {
+    if (env && std::strcmp(env, "LLAMA_ARG_LAZY_MODE") == 0 && !std::getenv(env) && std::getenv("LLAMA_ARG_TENSOR_READ_LAZY")) {
+        return "LLAMA_ARG_TENSOR_READ_LAZY";
+    }
+    return env;
+}
+
 bool common_arg::get_value_from_env(std::string & output) const {
     if (env == nullptr) return false;
     if (!args_neg.empty()) {
@@ -113,7 +121,7 @@ bool common_arg::get_value_from_env(std::string & output) const {
             return true;
         }
     }
-    char * value = std::getenv(env);
+    char * value = std::getenv(common_arg_env_name(env));
     if (value) {
         output = value;
         return true;
@@ -130,7 +138,7 @@ bool common_arg::has_value_from_env() const {
             return true;
         }
     }
-    return env != nullptr && std::getenv(env);
+    return env != nullptr && std::getenv(common_arg_env_name(env));
 }
 
 static std::vector<std::string> break_str_into_lines(std::string input, size_t max_char_per_line) {
@@ -213,6 +221,9 @@ std::vector<std::string> common_arg::get_env() const {
     std::vector<std::string> result;
     if (env) {
         result.push_back(std::string(env));
+        if (std::strcmp(env, "LLAMA_ARG_LAZY_MODE") == 0) {
+            result.push_back("LLAMA_ARG_TENSOR_READ_LAZY");
+        }
     }
     if (!args_neg.empty() && env) {
         // for compatibility, we need to add LLAMA_ARG_NO_ variant
@@ -850,7 +861,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 }
             } catch (std::exception & e) {
                 throw std::invalid_argument(string_format(
-                    "error while handling environment variable \"%s\": %s\n\n", opt.env, e.what()));
+                    "error while handling environment variable \"%s\": %s\n\n", common_arg_env_name(opt.env), e.what()));
             }
         }
     }
@@ -886,7 +897,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             auto opt = *tmp.first;
             bool is_positive = tmp.second;
             if (opt.has_value_from_env()) {
-                fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
+                fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", common_arg_env_name(opt.env), arg.c_str());
             }
             try {
                 if (opt.handler_void) {
@@ -928,6 +939,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+    // The two MoE expert caches are mutually exclusive: the backend-layer cache
+    // (--moe-cache) keeps the experts in host memory and dispatches the hits to the
+    // GPU, the llama-layer cache (--moe-cache-mib) copies the experts into a device
+    // buffer. Requesting both is an error, the explicit one wins over the default.
+    if (params.moe_cache.mode_explicit && params.moe_cache_size > 0) {
+        throw std::invalid_argument("error: --moe-cache and --moe-cache-mib are mutually exclusive, pick one\n");
+    }
+    if (params.moe_cache_size > 0) {
+        params.moe_cache.mode = COMMON_MOE_CACHE_MODE_OFF;
+        params.moe_cache.fit_selected = false;
+        LOG_INF("%s: the llama-layer MoE cache is enabled, the backend-layer cache is off\n", __func__);
+    } else if (params.moe_cache.mode_explicit) {
+        params.moe_cache_cpu_share = 0.0f;
+    }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
         LOG_INF("explicit MoE cache mode disables weight repacking\n");
@@ -2743,7 +2769,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
-        {"-lzm", "--lazy-mode"}, "MODE",
+        {"-lzm", "--tensor-read-lazy", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
         "- auto: on, but only for tensors larger than 4 GiB\n"
@@ -2809,6 +2835,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    add_opt(common_arg(
+        {"--moe-cache-mib"}, "N",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-cpu-share"}, "F",
+        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
+        [](common_params & params, const std::string & value) {
+            const float share = std::stof(value);
+            if (share < 0.0f || share > 1.0f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_cpu_share = share;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache"}, "MODE",
         "adaptively cache the hottest CPU-resident MoE experts in spare VRAM "
@@ -4292,6 +4339,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use EAGLE3 speculative decoding with the draft model",
         [](common_params & params) {
             params.speculative.draft.eagle3 = true;
+            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4299,6 +4347,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use DFlash speculative decoding with the draft model",
         [](common_params & params) {
             params.speculative.draft.dflash = true;
+            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

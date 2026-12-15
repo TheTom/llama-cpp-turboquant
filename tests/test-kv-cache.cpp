@@ -25,6 +25,9 @@ int main() {
 
     llama_backend_init();
 
+    // fork: the KV cache requires a multiple of 256 cells
+    constexpr uint32_t kv_size = 256;
+
     {
         std::string errors;
         llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
@@ -88,10 +91,10 @@ int main() {
         for (ggml_type type_k : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
             for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
                 llama_kv_cache source(*target, false, target->hparams, type_k, type_v,
-                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
+                        false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
                         [](uint32_t il) { return il == 0 ? 2 : -1; }, nullptr);
                 llama_kv_cache shared(*assistant, false, assistant->hparams, type_k, type_v,
-                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr, nullptr,
+                        false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr, nullptr,
                         [](int32_t il) { return il == 0 ? 2 : 1; });
 
                 GGML_ASSERT(source.get_k_scale(2) == (type_k == GGML_TYPE_F8_E4M3 ? target->layers[2].k_cache_s : nullptr));
@@ -113,7 +116,7 @@ int main() {
         init_model(*model, 1);
 
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
-                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                false, false, true, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
         // returns the first cell that takes the tokens
         auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
@@ -183,8 +186,7 @@ int main() {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
         init_model(*model, 1);
 
-        const uint32_t kv_size = 8;
-        const uint32_t n_swa   = 4;
+        constexpr llama_pos n_swa = kv_size / 2;
 
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
@@ -229,18 +231,18 @@ int main() {
         kv.seq_cp(0, 1, -1, -1);
 
         // fill the rest of the cache with tokens of each sequence that are still inside the window
-        for (llama_pos pos = 2; pos < 5; ++pos) {
+        for (llama_pos pos = 2; pos <= n_swa; ++pos) {
             GGML_ASSERT(add(0, pos));
             GGML_ASSERT(add(1, pos));
         }
 
         // the cache is full and only the shared cells are masked for both sequences
-        for (llama_pos pos = 5; pos < 16; ++pos) {
+        for (llama_pos pos = n_swa + 1; pos < 4*n_swa; ++pos) {
             GGML_ASSERT(add(0, pos));
             GGML_ASSERT(add(1, pos));
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
-            GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+            GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= n_swa);
         }
     }
 

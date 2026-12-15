@@ -31,6 +31,71 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+bool common_fit_has_shared_draft(const common_params & params) {
+    const auto & types = params.speculative.types;
+    return std::any_of(types.begin(), types.end(), [](common_speculative_type type) {
+        return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    });
+}
+
+// fork: match llama_prepare_model_devices ordering before the target is loaded
+static std::vector<ggml_backend_dev_t> common_fit_configured_devices(const common_params & params) {
+    if (!params.devices.empty()) {
+        return {params.devices.begin(), std::find(params.devices.begin(), params.devices.end(), nullptr)};
+    }
+
+    std::vector<ggml_backend_dev_t> devices, gpus, igpus;
+    std::set<std::string> gpu_ids;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (igpus.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpus.back())) {
+                igpus.push_back(dev);
+            }
+        } else if (type == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            if (std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "RPC") {
+                devices.push_back(dev);
+                continue;
+            }
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (!props.device_id || gpu_ids.insert(props.device_id).second) {
+                gpus.push_back(dev);
+            }
+        }
+    }
+    const auto & local = gpus.empty() ? igpus : gpus;
+    devices.insert(devices.end(), local.begin(), local.end());
+    return devices;
+}
+
+void common_fit_prepare_shared_draft(common_params & params) {
+    auto & draft = params.speculative.draft;
+    if (!params.speculative.has_dft() || !common_fit_has_shared_draft(params) || !draft.devices.empty()) {
+        return;
+    }
+
+    const auto devices = common_fit_configured_devices(params);
+    ggml_backend_dev_t selected = nullptr;
+    size_t best_free = 0;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (devices.size() > 1 && (int) i == params.main_gpu) {
+            continue;
+        }
+        size_t free, total;
+        ggml_backend_dev_memory(devices[i], &free, &total);
+        if (!selected || free > best_free) {
+            selected = devices[i];
+            best_free = free;
+        }
+    }
+    if (selected) {
+        draft.devices = {selected, nullptr};
+        LOG_INF("%s: auto-selected %s as the primary draft device\n", __func__, ggml_backend_dev_name(selected));
+    }
+}
+
 const char * common_moe_cache_tensor_override_pattern() {
     return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
 }
@@ -357,7 +422,21 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         throw std::runtime_error("failed to create llama_context from model");
     }
 
-    const size_t nd = llama_model_n_devices(model);
+    devs.clear();
+    for (int i = 0; i < llama_model_n_devices(model); i++) {
+        devs.push_back(llama_model_get_device(model, i));
+    }
+    // fork: the draft scheduler also allocates buffers on the target's devices
+    if (cparams->ctx_other) {
+        const auto * parent = llama_get_model(cparams->ctx_other);
+        for (int i = 0; i < llama_model_n_devices(parent); ++i) {
+            auto * dev = llama_model_get_device(parent, i);
+            if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+                devs.push_back(dev);
+            }
+        }
+    }
+    const size_t nd = devs.size();
     std::vector<llama_device_memory_data> ret(nd + 1);
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
@@ -375,7 +454,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             continue;
         }
         for (size_t i = 0; i < nd; i++) {
-            if (dev == llama_model_get_device(model, i)) {
+            if (dev == devs[i]) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
@@ -396,7 +475,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ret.back().total = total;
     }
     for (size_t i = 0; i < nd; i++) {
-        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        ggml_backend_dev_t dev = devs[i];
 
         size_t free;
         size_t total;
@@ -417,11 +496,6 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
         ret[i].free  = free;
         ret[i].total = total;
-    }
-
-    devs.clear();
-    for (int i = 0; i < llama_model_n_devices(model); i++) {
-        devs.push_back(llama_model_get_device(model, i));
     }
 
     hp_ngl         = llama_model_n_layer(model);
@@ -581,38 +655,82 @@ static void common_params_fit_impl(
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
-            extra->cparams->n_ctx = cparams->n_ctx;
-
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
-            dmds_t measured;
-            try {
-                measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
-            } catch (const std::runtime_error & e) {
-                // the extra model is optional, fit the main model alone rather than giving up
-                LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
-                dmds_extra = dmds_t(devs.size() + 1);
-                n_ctx_extra = cparams->n_ctx;
-                return;
-            }
-
             dmds_extra = dmds_t(devs.size() + 1);
-            dmds_extra.back().mb = measured.back().mb;
-            for (size_t je = 0; je < devs_extra.size(); je++) {
-                for (size_t id = 0; id < devs.size(); id++) {
-                    if (devs_extra[je] == devs[id]) {
-                        dmds_extra[id].mb.model   += measured[je].mb.model;
-                        dmds_extra[id].mb.context += measured[je].mb.context;
-                        dmds_extra[id].mb.compute += measured[je].mb.compute;
-                        break;
+            auto measure_extra = [&](llama_model_params parent) {
+                auto draft = *extra->cparams;
+                draft.n_ctx = cparams->n_ctx;
+
+                // fork: shared DFlash and DSpark tensors must exist when sizing the draft scheduler
+                llama_model_ptr model_parent;
+                llama_context_ptr ctx_parent;
+                if (extra->needs_parent) {
+                    common_fit_log_scope log_scope(log_level);
+                    parent.no_alloc  = true;
+                    parent.load_mode = LLAMA_LOAD_MODE_NONE;
+                    model_parent.reset(common_model_load(paths_model, parent));
+                    if (!model_parent) {
+                        throw std::runtime_error("failed to load the draft's parent model");
+                    }
+                    ctx_parent.reset(llama_init_from_model(model_parent.get(), *cparams));
+                    if (!ctx_parent) {
+                        throw std::runtime_error("failed to create the draft's parent context");
+                    }
+                    draft.ctx_other = ctx_parent.get();
+                }
+
+                const auto measured = common_get_device_memory_data_impl(
+                        extra->paths_model, extra->shares_model ? &parent : extra->mparams, &draft,
+                        devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+
+                // Keep the larger complete reservation on each device across placements.
+                for (size_t je = 0; je < measured.size(); ++je) {
+                    size_t id = devs.size(); // host
+                    if (je < devs_extra.size()) {
+                        const auto it = std::find(devs.begin(), devs.end(), devs_extra[je]);
+                        if (it == devs.end()) {
+                            continue;
+                        }
+                        id = it - devs.begin();
+                    }
+                    auto mb = measured[je].mb;
+                    if (extra->shares_model) {
+                        mb.model = 0;
+                    }
+                    if (mb.total() > dmds_extra[id].mb.total()) {
+                        dmds_extra[id].mb = mb;
                     }
                 }
+            };
+
+            try {
+                measure_extra(*mparams);
+            } catch (const std::runtime_error & e) {
+                LOG_WRN("%s: failed to measure the memory of the extra model: %s\n", __func__, e.what());
             }
-            if (extra->shares_model) {
-                for (llama_device_memory_data & dmd : dmds_extra) {
-                    dmd.mb.model = 0;
+
+            // fork: fitting can move the target's dense layers to the main device with experts on the CPU
+            if ((extra->shares_model || extra->needs_parent) && mparams->split_mode != LLAMA_SPLIT_MODE_NONE &&
+                    mparams->main_gpu >= 0 && (size_t) mparams->main_gpu < devs.size()) {
+                auto main = *mparams;
+                main.split_mode = LLAMA_SPLIT_MODE_NONE;
+                const std::vector<std::string> patterns = {common_moe_cache_tensor_override_pattern()};
+                std::vector<llama_model_tensor_buft_override> overrides;
+                if (extra->shares_model) {
+                    size_t n_user = 0;
+                    while (main.tensor_buft_overrides && main.tensor_buft_overrides[n_user].pattern) {
+                        ++n_user;
+                    }
+                    overrides = common_fit_candidate_overrides(main.tensor_buft_overrides, n_user, patterns);
+                    main.tensor_buft_overrides = overrides.data();
+                    main.use_extra_bufts = false;
+                }
+                try {
+                    measure_extra(main);
+                } catch (const std::runtime_error & e) {
+                    LOG_WRN("%s: failed to measure main-device draft memory: %s\n", __func__, e.what());
                 }
             }
 
@@ -1027,9 +1145,8 @@ static void common_params_fit_impl(
         return ret;
     };
 
-    auto set_cache_layer_split = [&](const std::vector<uint32_t> & layers,
-            llama_model_params & candidate, float * split,
-            llama_model_tensor_buft_override * overrides) {
+    auto set_cache_layer_counts = [&](const std::vector<uint32_t> & layers,
+            llama_model_params & candidate, float * split) {
         GGML_ASSERT(layers.size() == nd);
         std::fill(split, split + llama_max_devices(), 0.0f);
         candidate.n_gpu_layers = 0;
@@ -1042,8 +1159,12 @@ static void common_params_fit_impl(
                 split[id] = layers[id];
             }
         }
-        // the skipped NextN layers follow the output layer, keep them on the same device
+        // The loader counts skipped NextN layers immediately before the output layer.
+        // Keep them on the output device in both the probe and the selected placement.
         if (hp_nsk > 0 && candidate.n_gpu_layers > 0) {
+            if ((uint64_t)candidate.n_gpu_layers + hp_nsk > INT32_MAX) {
+                throw std::runtime_error("cache candidate layer count overflowed");
+            }
             candidate.n_gpu_layers += hp_nsk;
             if (nd > 1) {
                 size_t id_last = nd - 1;
@@ -1054,6 +1175,12 @@ static void common_params_fit_impl(
             }
         }
         candidate.tensor_split = split;
+    };
+
+    auto set_cache_layer_split = [&](const std::vector<uint32_t> & layers,
+            llama_model_params & candidate, float * split,
+            llama_model_tensor_buft_override * overrides) {
+        set_cache_layer_counts(layers, candidate, split);
         // the user's own overrides come first, the fit's after them
         for (size_t i = 0; i < n_user_tbo; i++) {
             overrides[i] = tensor_buft_overrides[i];
@@ -1457,18 +1584,11 @@ static void common_params_fit_impl(
                 while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
 
-                    // Build candidate: all layers on main GPU, the 'mid'
-                    // smallest-footprint layers' experts moved to CPU
+                    // Use the dense candidate's split and move the 'mid'
+                    // smallest-footprint layers' experts to the CPU.
                     std::vector<float> candidate_split(llama_max_devices(), 0.0f);
                     llama_model_params candidate = *mparams;
-
-                    candidate.n_gpu_layers = 0;
-                    for (size_t id = 0; id < nd; id++) {
-                        if ((uint64_t)candidate.n_gpu_layers + cache_layers[id] > INT32_MAX) break;
-                        candidate.n_gpu_layers += cache_layers[id];
-                        if (nd > 1) candidate_split[id] = (float)cache_layers[id];
-                    }
-                    candidate.tensor_split = candidate_split.data();
+                    set_cache_layer_counts(cache_layers, candidate, candidate_split.data());
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
                     // after the user's own overrides, so they stay in effect
@@ -1523,13 +1643,7 @@ static void common_params_fit_impl(
 
                 if (best_n_evict >= 0) {
                     // Apply the best placement with minimal expert eviction
-                    std::fill(tensor_split, tensor_split + llama_max_devices(), 0.0f);
-                    mparams->n_gpu_layers = 0;
-                    for (size_t id = 0; id < nd; id++) {
-                        mparams->n_gpu_layers += cache_layers[id];
-                        if (nd > 1) tensor_split[id] = (float)cache_layers[id];
-                    }
-                    mparams->tensor_split = tensor_split;
+                    set_cache_layer_counts(cache_layers, *mparams, tensor_split);
 
                     // Generate final per-layer overrides
                     // after the user's own overrides, so they stay in effect

@@ -104,7 +104,9 @@ int main(int argc, char ** argv) {
     params.tensor_buft_overrides     = params.speculative.draft.tensor_buft_overrides;
 
     // the MoE cache is only used by the target context
-    params.moe_cache = common_moe_cache_params{};
+    params.moe_cache           = { COMMON_MOE_CACHE_MODE_OFF, 0, true, false };
+    params.moe_cache_size      = 0;
+    params.moe_cache_cpu_share = 0.0f;
 
     auto llama_init_dft = common_init_from_params(params);
 

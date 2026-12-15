@@ -112,6 +112,22 @@ static void test(void) {
         }
     }
 
+    for (const auto type : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        common_params base;
+        base.kv_stream_arena_mib = 512;
+        base.n_parallel = 1;
+        base.speculative.types = {type};
+        base.speculative.draft.chain = true;
+        base.speculative.draft.n_max = 4;
+
+        const auto draft = common_base_params_to_speculative(base);
+        GGML_ASSERT(base.kv_stream_arena_mib == 512);
+        GGML_ASSERT(draft.kv_stream_arena_mib == 0);
+        GGML_ASSERT(draft.n_outputs_max == 4);
+        GGML_ASSERT(draft.n_outputs_max_per_seq == 4);
+        GGML_ASSERT(base.speculative.need_n_rs_seq() == 4);
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     for (int ex = 0; ex < LLAMA_EXAMPLE_COUNT; ex++) {
         try {
@@ -320,6 +336,18 @@ static void test(void) {
     assert(!no_chain_params.speculative.draft.chain);
     assert(no_chain_params.speculative.draft.n_max == 3);
 
+    for (auto ex : {LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}) {
+        for (const std::string name : {"dflash", "eagle3"}) {
+            common_params alias, canonical;
+            argv = {"binary_name", "-m", "model_file.gguf", "--" + name};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), alias, ex));
+            argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-" + name};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), canonical, ex));
+            assert(alias.speculative.types == canonical.speculative.types);
+            assert(common_speculative_n_max(&alias.speculative) == alias.speculative.draft.n_max);
+        }
+    }
+
     // the adaptive MTP type parses to the dedicated enum value
     argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive"};
     common_params spec_params;
@@ -407,6 +435,96 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    printf("test-arg-parser: test MoE cache and repack modes\n\n");
+
+    {
+        common_params defaults;
+        assert(defaults.moe_cache.mode == COMMON_MOE_CACHE_MODE_AUTO);
+        assert(!defaults.moe_cache.mode_explicit);
+        assert(common_context_params_to_llama(defaults).moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED);
+
+        const std::vector<std::vector<std::string>> invalid_args = {
+            {"--moe-cache"},
+            {"--moe-cache", "invalid"},
+            {"--moe-cache", "-1"},
+            {"--moe-cache", "1048577"},
+            {"--moe-cache", "256x"},
+            {"--moe-cache", "999999999999999999999999"},
+            {"--moe-cache", "auto", "--moe-cache-mib", "512"},
+            {"--moe-cache-mib", "512", "--moe-cache", "on"},
+        };
+        for (const auto & args : invalid_args) {
+            common_params p;
+            argv = {"binary_name", "-m", "model.gguf"};
+            argv.insert(argv.end(), args.begin(), args.end());
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        }
+
+        auto check_cache = [&](const std::vector<std::string> & args, common_moe_cache_mode mode,
+                               llama_moe_cache_mode ctx_mode, size_t budget_mib, bool repack) {
+            common_params p;
+            argv = {"binary_name", "-m", "model.gguf"};
+            argv.insert(argv.end(), args.begin(), args.end());
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+            assert(p.moe_cache.mode_explicit);
+            assert(p.moe_cache.mode == mode);
+            assert(p.moe_cache.budget_mib == budget_mib);
+            assert(p.no_extra_bufts == !repack);
+            const auto ctx = common_context_params_to_llama(p);
+            assert(ctx.moe_cache_mode == ctx_mode);
+            assert(ctx.moe_cache_budget_mib == budget_mib);
+            assert(ctx.moe_cache_size == 0);
+        };
+        check_cache({"--moe-cache", "auto"}, COMMON_MOE_CACHE_MODE_AUTO, LLAMA_MOE_CACHE_MODE_AUTO, 0, true);
+        check_cache({"--moe-cache", "soft"}, COMMON_MOE_CACHE_MODE_SOFT, LLAMA_MOE_CACHE_MODE_ON, 0, true);
+        check_cache({"--moe-cache", "on", "--repack"}, COMMON_MOE_CACHE_MODE_ON, LLAMA_MOE_CACHE_MODE_ON, 0, false);
+        check_cache({"--repack", "--moe-cache", "256"}, COMMON_MOE_CACHE_MODE_ON, LLAMA_MOE_CACHE_MODE_ON, 256, false);
+        check_cache({"--moe-cache", "1048576"}, COMMON_MOE_CACHE_MODE_ON, LLAMA_MOE_CACHE_MODE_ON, 1048576, false);
+        check_cache({"--moe-cache", "256", "--moe-cache", "auto"}, COMMON_MOE_CACHE_MODE_AUTO, LLAMA_MOE_CACHE_MODE_AUTO, 0, true);
+        check_cache({"--moe-cache", "off", "--repack"}, COMMON_MOE_CACHE_MODE_OFF, LLAMA_MOE_CACHE_MODE_OFF, 0, true);
+        check_cache({"--moe-cache", "0"}, COMMON_MOE_CACHE_MODE_OFF, LLAMA_MOE_CACHE_MODE_OFF, 0, true);
+        check_cache({"--moe-cache", "auto", "--no-repack"}, COMMON_MOE_CACHE_MODE_AUTO, LLAMA_MOE_CACHE_MODE_AUTO, 0, false);
+
+        common_params p;
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "512", "--moe-cache-cpu-share", "0.25"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        const auto ctx = common_context_params_to_llama(p);
+        assert(ctx.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF);
+        assert(ctx.moe_cache_size == 512*1024*1024);
+        assert(ctx.moe_cache_cpu_share == 0.25f);
+    }
+
+    for (const auto * flag : {"--kv-stream-arena-mib", "--kv-stream-stage-mib"}) {
+        common_params p;
+        assert(p.kv_stream_arena_mib == 0);
+        argv = {"binary_name", "-m", "model.gguf", flag, "4096"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.kv_stream_arena_mib == 4096);
+        assert(common_context_params_to_llama(p).kv_stream_arena_mib == 4096);
+        assert(!common_params_should_fit_device_memory(p));
+        argv.back() = "-1";
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        argv.back() = "0";
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.kv_stream_arena_mib == 0);
+        assert(common_params_should_fit_device_memory(p));
+    }
+
+    for (const auto * flag : {"-lzm", "--lazy-mode", "--tensor-read-lazy"}) {
+        common_params p;
+        argv = {"binary_name", "-m", "model.gguf", flag, "on"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(common_model_params_to_llama(p).lazy_mode == LLAMA_LAZY_MODE_ON);
+        argv.back() = "off";
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.lazy_mode == LLAMA_LAZY_MODE_OFF);
+        argv.back() = "auto";
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.lazy_mode == LLAMA_LAZY_MODE_AUTO);
+        argv.back() = "invalid";
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
@@ -437,6 +555,49 @@ static void test(void) {
     argv = {"binary_name"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_MLOCK);
+
+    unsetenv("LLAMA_ARG_LOAD_MODE");
+    setenv("LLAMA_ARG_MOE_CACHE", "invalid", true);
+    argv = {"binary_name"};
+    assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    setenv("LLAMA_ARG_MOE_CACHE", "on", true);
+    {
+        common_params p;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON);
+        assert(p.moe_cache.mode_explicit);
+        assert(p.no_extra_bufts);
+    }
+    {
+        common_params p;
+        argv = {"binary_name", "--moe-cache", "off"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF);
+        assert(p.moe_cache.mode_explicit);
+        assert(!p.no_extra_bufts);
+        assert(common_context_params_to_llama(p).moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF);
+    }
+    unsetenv("LLAMA_ARG_MOE_CACHE");
+
+    {
+        common_params p;
+        argv = {"binary_name"};
+        unsetenv("LLAMA_ARG_LAZY_MODE");
+        setenv("LLAMA_ARG_TENSOR_READ_LAZY", "invalid", true);
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        setenv("LLAMA_ARG_TENSOR_READ_LAZY", "on", true);
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.lazy_mode == LLAMA_LAZY_MODE_ON);
+        setenv("LLAMA_ARG_LAZY_MODE", "off", true);
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.lazy_mode == LLAMA_LAZY_MODE_OFF);
+        argv = {"binary_name", "--tensor-read-lazy", "auto"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.lazy_mode == LLAMA_LAZY_MODE_AUTO);
+        unsetenv("LLAMA_ARG_LAZY_MODE");
+        unsetenv("LLAMA_ARG_TENSOR_READ_LAZY");
+    }
 
     setenv("LLAMA_ARG_LOAD_MODE", "mmap+mlock", true);
     argv = {"binary_name"};
