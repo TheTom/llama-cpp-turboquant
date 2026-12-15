@@ -99,6 +99,16 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
     }
 
+    // Block KV streaming: the base cache scales with context length and is
+    // the one worth streaming; the SWA cache is window-bounded (small by
+    // construction) and stays always-resident, UNLESS swa_full makes it
+    // full-context-length too (size_swa == size_base), in which case it
+    // needs streaming just as much as the base cache does. Concurrently
+    // streaming both requires the phase arena to support more than one
+    // lease at once, which it doesn't yet (see get_kv_stream_targets() and
+    // the multi-cache streaming plan) - forwarding the same
+    // kv_stream_phase_arena to both here is safe today only because no
+    // caller reaches the swa_full branch with streaming enabled yet.
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
@@ -107,11 +117,15 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    const bool swa_is_full_length = size_swa == size_base;
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
-            "", false, kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes);
+            "", false,
+            swa_is_full_length ? kv_stream_stage_bytes : 0,
+            swa_is_full_length ? kv_stream_phase_arena : nullptr,
+            swa_is_full_length ? kv_stream_maximum_pool_bytes : 0);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
