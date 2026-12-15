@@ -6,9 +6,10 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    11
+// HELLO checks major and minor only. Keep the fork's op and type IDs separate
+// from upstream 11.x in both directions, including older upstream clients.
+#define RPC_PROTO_MAJOR_VERSION    (0x80 | 11)
 #define RPC_PROTO_MINOR_VERSION    0
-// upstream 11.0.0, the TurboQuant fork bumps the patch for GGML_OP_TURBO_WHT
 #define RPC_PROTO_PATCH_VERSION    1
 
 #ifdef  __cplusplus

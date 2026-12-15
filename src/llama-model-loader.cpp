@@ -896,6 +896,10 @@ llama_model_loader::llama_model_loader(
             uint32_t ftype_val = 0;
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
+                // fork: upstream F8_E4M3 and legacy Q8_CR share file type 42. Only the fork can write Q8_CR tensors.
+                if (ftype == LLAMA_FTYPE_MOSTLY_Q8_CR && n_type.count(GGML_TYPE_F8_E4M3) && !n_type.count(GGML_TYPE_Q8_CR)) {
+                    ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3;
+                }
             }
         }
 

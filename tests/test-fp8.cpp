@@ -9,6 +9,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model.h"
+#include "../src/llama-model-loader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -604,6 +605,36 @@ static test_status test_fp8_kv(const std::string & path, const char * target_bac
     return test_status::PASS;
 }
 
+static void check_fp8_file_type(const std::string & path) {
+    auto check = [&](uint32_t file_type, ggml_type weight_type, llama_ftype expected) {
+        ggml_context_ptr ctx(ggml_init({4096, nullptr, false}));
+        gguf_context_ptr meta(gguf_init_empty());
+        gguf_set_val_str(meta.get(), "general.architecture", "llama");
+        gguf_set_val_u32(meta.get(), "general.file_type", file_type);
+        auto add_tensor = [&](const char * name, ggml_type type, int64_t size) {
+            ggml_tensor * tensor = ggml_new_tensor_1d(ctx.get(), type, size);
+            ggml_set_name(tensor, name);
+            ggml_set_zero(tensor);
+            gguf_add_tensor(meta.get(), tensor);
+        };
+        add_tensor("output.weight",      weight_type,   256);
+        add_tensor("output.scale",       GGML_TYPE_F32, 1);
+        add_tensor("output.input_scale", GGML_TYPE_F32, 1);
+        if (!gguf_write_to_file(meta.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write file type fixture");
+        }
+        std::vector<std::string> splits;
+        llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, LLAMA_LOAD_MODE_NONE,
+                false, false, false, nullptr, nullptr);
+        GGML_ASSERT(ml.ftype == expected);
+    };
+
+    // fork: upstream and legacy file type IDs overlap. Scale tensors outnumber the weight.
+    check(42, GGML_TYPE_F8_E4M3, LLAMA_FTYPE_MOSTLY_F8_E4M3);
+    check(42, GGML_TYPE_Q8_CR,   LLAMA_FTYPE_MOSTLY_Q8_CR);
+    check(48, GGML_TYPE_F8_E4M3, LLAMA_FTYPE_MOSTLY_F8_E4M3);
+}
+
 static void test_fp8(const std::string & model_path) {
     const auto dir = std::filesystem::temp_directory_path() / ("llama-fp8-" + std::to_string(std::random_device{}()));
     if (!std::filesystem::create_directory(dir)) {
@@ -634,6 +665,7 @@ static void test_fp8(const std::string & model_path) {
     model_params.use_extra_bufts = false;
     model_params.progress_callback = silent_model_load_progress;
 
+    check_fp8_file_type((files.dir / "file-type.gguf").string());
     const int64_t n_embd = prepare_models(model_path, input, reference);
     check_model_save(input, model_params);
     check_model_save(reference, model_params);
