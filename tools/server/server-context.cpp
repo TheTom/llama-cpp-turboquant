@@ -455,6 +455,11 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
+        // a restored checkpoint only concerns the request that restored it: a cancelled request
+        // must not leave the flag behind, or the next request on this slot is kept out of the
+        // mixed batches for a checkpoint it does not have
+        prompt_checkpoint_restored = false;
+
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
