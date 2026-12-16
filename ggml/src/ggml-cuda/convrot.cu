@@ -170,7 +170,7 @@ __global__ void convrot_quantize_q8_1_cuda(
     const float d = amax/127.0f;
     const int8_t q = amax == 0.0f ? 0 : int8_t(roundf(xi/d));
 
-    if constexpr (mmq_layout) {
+    if (mmq_layout) {
         const int64_t k_block = group*2 + warp/4;
         const int64_t ib = i23*(ne1*(ne0/QK8_1_MMQ)) + k_block*ne1 + i1;
         block_q8_1_mmq * y = (block_q8_1_mmq *) dst + ib;
@@ -311,7 +311,7 @@ __global__ void convrot_quantize_q8_1_warp_cuda(
         const float d = amax/127.0f;
         const int8_t q = amax == 0.0f ? 0 : int8_t(roundf(xi/d));
 
-        if constexpr (mmq_layout) {
+        if (mmq_layout) {
             const int64_t k_block = group*2 + j/4;
             const int64_t ib = i23*(ne1*(ne0/QK8_1_MMQ)) + k_block*ne1 + i1;
             block_q8_1_mmq * y = (block_q8_1_mmq *) dst + ib;

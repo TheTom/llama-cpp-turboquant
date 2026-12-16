@@ -141,6 +141,10 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_include_directories(${TARGET} PRIVATE "${CMAKE_SOURCE_DIR}/.cuda10-stub-include")
+    target_link_libraries(${TARGET} PRIVATE stdc++fs)
+endif()
 target_link_libraries(${TARGET} PRIVATE cpp-httplib)
 
 if (LLAMA_LLGUIDANCE)

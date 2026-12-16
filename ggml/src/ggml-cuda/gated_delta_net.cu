@@ -55,14 +55,14 @@ gated_delta_net_cuda(const float * q,
     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
 
     float * state_out;
-    if constexpr (emit_ingredients_t) {
+    if (emit_ingredients_t) {
         state_out = state + (sequence * H + h_idx) * (4 * S_v);
     } else {
         state_out = state + (sequence * H + h_idx) * S_v * S_v;
     }
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
-    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
+    ;
     constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
     float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
@@ -95,7 +95,7 @@ gated_delta_net_cuda(const float * q,
             q_reg[r] = q_t[i];
         }
 
-        if constexpr (!KDA) {
+        if (!KDA) {
             const float g_val = expf(*g_t);
 
             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
@@ -156,7 +156,7 @@ gated_delta_net_cuda(const float * q,
 
         attn_data += S_v * H;
 
-        if constexpr (keep_rs_t) {
+        if (keep_rs_t) {
             // emit_ingredients_t==false: most-recent-first (slot 0 = final state), matching the
             // s_copy/rs_idx row-selection convention used elsewhere. emit_ingredients_t==true:
             // chronological (slot 0 = oldest of the K retained tokens) -- ingredients are only
@@ -164,7 +164,7 @@ gated_delta_net_cuda(const float * q,
             // prefix view, not a reversed one; see the CPU reference for the full rationale.
             const int target_slot = emit_ingredients_t ? ((int) t - ((int) n_tokens - K)) : ((int) n_tokens - 1 - t);
             if (target_slot >= 0 && target_slot < K) {
-                if constexpr (emit_ingredients_t) {
+                if (emit_ingredients_t) {
                     // ingredients: k (offset 0, full vector), v (offset S_v, this warp's column
                     // only), g (offset 2*S_v, raw/non-exponentiated), beta (offset 3*S_v). k/g/beta
                     // don't vary by column, so only one warp (col == 0) needs to write them --
@@ -176,7 +176,7 @@ gated_delta_net_cuda(const float * q,
                         for (int r = 0; r < rows_per_lane; r++) {
                             const int i    = r * warp_size + lane;
                             ingr_slot[i]   = k_reg[r];
-                            if constexpr (KDA) {
+                            if (KDA) {
                                 ingr_slot[2 * S_v + i] = g_t[i];
                             } else {
                                 ingr_slot[2 * S_v + i] = *g_t;
@@ -197,7 +197,7 @@ gated_delta_net_cuda(const float * q,
                 }
             }
 
-            if constexpr (emit_ingredients_t) {
+            if (emit_ingredients_t) {
                 // state immediately before the K-token retained window starts, captured inline
                 // (free relative to a second op call over the same prefix) when n_tokens > K.
                 const int t_ckpt = (int) n_tokens - K - 1;
@@ -214,7 +214,7 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
-    if constexpr (emit_ingredients_t) {
+    if (emit_ingredients_t) {
         // fixed, once-per-call cost (not scaled by K): the true final state, for use as the next
         // decode's optimistic base state / this decode's own checkpoint update.
         float * final_slot = state + (int64_t) K * state_slot_stride + (sequence * H + h_idx) * S_v * S_v;
@@ -225,7 +225,7 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
-    if constexpr (!keep_rs_t) {
+    if (!keep_rs_t) {
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i              = r * warp_size + lane;

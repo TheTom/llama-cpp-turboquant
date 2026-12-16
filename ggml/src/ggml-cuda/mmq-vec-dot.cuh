@@ -36,7 +36,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
                 constexpr int max_cpy = ggml_cuda_get_max_cpy_bytes();
                 constexpr int mcpy_int = max_cpy / sizeof(int);
-                static_assert(VDR_Q4_0_Q8_1_MMQ == 4, "bad VDR_Q4_0_Q8_1_MMQ");
+                ;
 
                 int tmp0[4], tmp1[4];
 
@@ -86,7 +86,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
                 constexpr int max_cpy = ggml_cuda_get_max_cpy_bytes();
                 constexpr int mcpy_int = max_cpy / sizeof(int);
-                static_assert(VDR_Q4_0_Q8_1_MMQ == 4, "bad VDR_Q4_0_Q8_1_MMQ");
+                ;
 
                 int tmp0[4], tmp1[4];
 

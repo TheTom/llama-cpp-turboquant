@@ -46,15 +46,15 @@ static void moe_cache_register_stub(const void * owner) {
 
 #define MOE_CACHE_LOG(...) GGML_LOG_INFO(__VA_ARGS__)
 
-static constexpr int    moe_cache_cc_forced_min               = 700;
-static constexpr int    moe_cache_cc_ampere                   = 800;
-static constexpr size_t moe_cache_expert_bytes_ampere_min     = 512u << 10;
-static constexpr size_t moe_cache_expert_bytes_pre_ampere_min = 1u << 20;
-static constexpr int    moe_cache_batch_max                   = 8;
-static constexpr int    moe_cache_pool_slots_min              = 64;
-static constexpr size_t moe_cache_slab_bytes_auto_min         = 1ull << 30;
-static constexpr int    moe_cache_node_rows_max               = 64;
-static constexpr size_t moe_cache_overlap_bytes_per_token     = 8u << 20;
+static const int moe_cache_cc_forced_min = 700;
+static const int moe_cache_cc_ampere = 800;
+static const size_t moe_cache_expert_bytes_ampere_min = 512u << 10;
+static const size_t moe_cache_expert_bytes_pre_ampere_min = 1u << 20;
+static const int moe_cache_batch_max = 8;
+static const int moe_cache_pool_slots_min = 64;
+static const size_t moe_cache_slab_bytes_auto_min = 1ull << 30;
+static const int moe_cache_node_rows_max = 64;
+static const size_t moe_cache_overlap_bytes_per_token = 8u << 20;
 
 // Adaptive cpu-overlap calibration (see moe_cache_calibration_on_enter/leave):
 // only runs while overlap_cpu_rows is left automatic. Candidate -1 means
@@ -64,18 +64,18 @@ static constexpr size_t moe_cache_overlap_bytes_per_token     = 8u << 20;
 // as before this change. Candidates are tried in order, each over a window
 // of real decode scopes; whichever measures the lowest average wall time
 // wins and is locked in for the rest of the session.
-static constexpr int    moe_cache_calib_candidates[]           = { -1, 0, 1, 2, 4, 8 };
-static constexpr int    moe_cache_calib_candidate_count        = 6;
+static const int moe_cache_calib_candidates[] = { -1, 0, 1, 2, 4, 8 };
+static const int moe_cache_calib_candidate_count = 6;
 // Absorbs one-time cold-start cost (CUDA kernel JIT, page cache fill, thread/
 // frequency governor settling) before any candidate timing counts -- this
 // dwarfs the row-count effect being measured if skipped.
-static constexpr int    moe_cache_calib_global_warmup_scopes   = 64;
+static const int moe_cache_calib_global_warmup_scopes = 64;
 // Round-robin sweep: each candidate gets `rounds` short trials rather than
 // one long block, so residual drift after warm-up spreads evenly instead of
 // biasing whichever candidate happens to run first.
-static constexpr int    moe_cache_calib_rounds                 = 3;
-static constexpr int    moe_cache_calib_round_warmup_scopes    = 1;
-static constexpr int    moe_cache_calib_round_measured_scopes  = 4;
+static const int moe_cache_calib_rounds = 3;
+static const int moe_cache_calib_round_warmup_scopes = 1;
+static const int moe_cache_calib_round_measured_scopes = 4;
 
 enum class moe_cache_slot_state : uint8_t {
     free,

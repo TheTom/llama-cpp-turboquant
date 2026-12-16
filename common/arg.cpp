@@ -31,7 +31,13 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+#include <experimental/filesystem>
+namespace fs = std::experimental::filesystem;
+#else
 #include <filesystem>
+namespace fs = std::filesystem;
+#endif
 #include <fstream>
 #include <list>
 #include <regex>
@@ -3862,7 +3868,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.path_prompts_log_dir = value;
             std::error_code ec;
-            std::filesystem::create_directories(value, ec);
+            fs::create_directories(value, ec);
             if (ec) {
                 fprintf(stderr, "warning: failed to create prompts-log-dir '%s': %s\n", value.c_str(), ec.message().c_str());
             }

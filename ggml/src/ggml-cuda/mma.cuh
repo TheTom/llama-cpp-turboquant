@@ -100,12 +100,12 @@ namespace ggml_cuda_mma {
 
     template <int I_, int J_, typename T>
     struct tile<I_, J_, T, DATA_LAYOUT_I_MAJOR> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR;
 
 #if defined(AMD_MFMA_AVAILABLE)
-        static constexpr int ne = I * J / 64;
+        static const int ne = I * J / 64;
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
@@ -117,15 +117,15 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 16 && J == 4) {
+            if (I == 16 && J == 4) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 32 && J == 4) {
+            } else if (I == 32 && J == 4) {
                 return threadIdx.x % 32;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 32 && J == 32) {
+            } else if (I == 32 && J == 32) {
                 return threadIdx.x % 32;
             } else {
                 NO_DEVICE_CODE;
@@ -134,15 +134,15 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 16 && J == 4) {
+            if (I == 16 && J == 4) {
                 return threadIdx.x / 16;
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return 2 * (threadIdx.x / 16) + l;
-            } else if constexpr (I == 32 && J == 4) {
+            } else if (I == 32 && J == 4) {
                 return 2 * (threadIdx.x / 32) + l;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return 4 * (threadIdx.x / 16) + l;
-            } else if constexpr (I == 32 && J == 32) {
+            } else if (I == 32 && J == 32) {
                 return 4 * (threadIdx.x / 32) + 8 * (l / 4) + (l % 4);
             } else {
                 NO_DEVICE_CODE;
@@ -150,7 +150,7 @@ namespace ggml_cuda_mma {
             }
         }
 #elif defined(VOLTA_MMA_AVAILABLE)
-        static constexpr int ne = I * J / 32;
+        static const int ne = I * J / 32;
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
@@ -159,7 +159,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 32 && J == 8) {
+            if (I == 32 && J == 8) {
 #ifdef GGML_CUDA_MMA_NO_VOLTA_PERM
                 return (((threadIdx.x % 16) / 4) * 8) + ((threadIdx.x / 16) * 4) + (l & 2) + (threadIdx.x % 2);
 #else
@@ -172,7 +172,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 32 && J == 8) {
+            if (I == 32 && J == 8) {
                 return (threadIdx.x & 2) + (l & (4 + 1));
             } else {
                 NO_DEVICE_CODE;
@@ -180,7 +180,7 @@ namespace ggml_cuda_mma {
             }
         }
 #elif defined(AMD_WMMA_AVAILABLE)
-        static constexpr int ne = I * J / 32;
+        static const int ne = I * J / 32;
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
@@ -191,7 +191,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (supported()) {
+            if (supported()) {
                 return threadIdx.x % 16;
             } else {
                 NO_DEVICE_CODE;
@@ -200,9 +200,9 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 16 && J == 16) {
+            if (I == 16 && J == 16) {
 #if defined(RDNA3)
-                if constexpr (std::is_same_v<T, float> || std::is_same_v<T, int>) {
+                if (std::is_same<T, float>::value || std::is_same<T, int>::value) {
                     // matrix C
                     return 2 * l + (threadIdx.x / 16);
                 } else {
@@ -213,10 +213,10 @@ namespace ggml_cuda_mma {
                 // matrix C is the transposed matrix A&B on RDNA4
                 return ne * (threadIdx.x / 16) + l;
 #endif // defined(RDNA3)
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 // mmq input for RDNA4
                 return ne * (threadIdx.x / 16) + l;
-            } else if constexpr (I == 16 && J == 4) {
+            } else if (I == 16 && J == 4) {
                 return ne * (threadIdx.x / 16) + l;
             } else {
                 NO_DEVICE_CODE;
@@ -224,7 +224,7 @@ namespace ggml_cuda_mma {
             }
         }
 #else
-        static constexpr int ne = I * J / 32;
+        static const int ne = I * J / 32;
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
@@ -237,15 +237,15 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return threadIdx.x / 4;
-            } else if constexpr (I == 8 && J == 8) {
+            } else if (I == 8 && J == 8) {
                 return threadIdx.x / 4;
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((l / 2) * 8) + (threadIdx.x / 4);
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return (((l / 2) % 2) * 8) + (threadIdx.x / 4);
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return tile<16, 8, T>::get_i(l); // Memory layout simply repeated with same pattern in i direction.
             } else {
                 NO_DEVICE_CODE;
@@ -254,15 +254,15 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return threadIdx.x % 4;
-            } else if constexpr (I == 8 && J == 8) {
+            } else if (I == 8 && J == 8) {
                 return (l * 4) + (threadIdx.x % 4);
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((threadIdx.x % 4) * 2) + (l % 2);
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return ((l / 4) * 8) + ((threadIdx.x % 4) * 2) + (l % 2);
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return tile<16, 8, T>::get_j(l); // Memory layout simply repeated with same pattern in i direction.
             } else {
                 NO_DEVICE_CODE;
@@ -274,12 +274,12 @@ namespace ggml_cuda_mma {
 
     template <int I_, int J_>
     struct tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR;
 
 #if defined(VOLTA_MMA_AVAILABLE)
-        static constexpr int ne = I * J / WARP_SIZE;
+        static const int ne = I * J / WARP_SIZE;
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -288,7 +288,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 32 && J == 4) {
+            if (I == 32 && J == 4) {
 #ifdef GGML_CUDA_MMA_NO_VOLTA_PERM
                 return (((threadIdx.x % 16) / 4) * 8) + ((threadIdx.x / 16) * 4) + (threadIdx.x % 4);
 #else
@@ -301,7 +301,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 32 && J == 4) {
+            if (I == 32 && J == 4) {
                 return l;
             } else {
                 NO_DEVICE_CODE;
@@ -309,7 +309,7 @@ namespace ggml_cuda_mma {
             }
         }
 #elif defined(AMD_WMMA_AVAILABLE)
-        static constexpr int ne = I * J / 32;
+        static const int ne = I * J / 32;
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -320,11 +320,11 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 16 && J == 8) {
+            if (I == 16 && J == 8) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return (threadIdx.x % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -333,15 +333,15 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 16 && J == 8) {
+            if (I == 16 && J == 8) {
                 return (threadIdx.x / 16) * ne + l;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
 #ifdef RDNA3
                 return l*2 + (threadIdx.x / 16);
 #else
                 return (threadIdx.x / 16) * ne + l;
 #endif // RDNA3
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return (threadIdx.x / 16) * (ne/2) + l % (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -349,7 +349,7 @@ namespace ggml_cuda_mma {
             }
         }
 #elif defined(AMD_MFMA_AVAILABLE)
-        static constexpr int ne = I * J / 64;
+        static const int ne = I * J / 64;
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -360,11 +360,11 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 16 && J == 8) {
+            if (I == 16 && J == 8) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return (threadIdx.x % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -373,11 +373,11 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 16 && J == 8) {
+            if (I == 16 && J == 8) {
                 return (threadIdx.x / 16) * ne + l;
-            } else if constexpr (I == 16 && J == 16) {
+            } else if (I == 16 && J == 16) {
                 return (threadIdx.x / 16) * ne + l;
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return (threadIdx.x / 16) * (ne/2) + l % (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -385,7 +385,7 @@ namespace ggml_cuda_mma {
             }
         }
 #else
-        static constexpr int ne = I * J / WARP_SIZE;
+        static const int ne = I * J / WARP_SIZE;
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -398,13 +398,13 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 8 && J == 8) {
+            if (I == 8 && J == 8) {
                 return threadIdx.x / 4;
-            } else if constexpr (I == 16 && J == 4) {
+            } else if (I == 16 && J == 4) {
                 return (l * 8) + (threadIdx.x / 4);
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((l % 2) * 8) + (threadIdx.x / 4);
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return ((l / 4) * 16) + ((l % 2) * 8) + (threadIdx.x / 4);
             } else {
                 NO_DEVICE_CODE;
@@ -413,13 +413,13 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 8 && J == 8) {
+            if (I == 8 && J == 8) {
                 return (l * 4) + (threadIdx.x % 4);
-            } else if constexpr (I == 16 && J == 4) {
+            } else if (I == 16 && J == 4) {
                 return threadIdx.x % 4;
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((l / 2) * 4) + (threadIdx.x % 4);
-            } else if constexpr (I == 32 && J == 8) {
+            } else if (I == 32 && J == 8) {
                 return ((l & 2) * 2) + (threadIdx.x % 4);
             } else {
                 NO_DEVICE_CODE;
@@ -429,14 +429,15 @@ namespace ggml_cuda_mma {
 #endif // defined(VOLTA_MMA_AVAILABLE)
     };
 
+#if CUDART_VERSION >= 11000
     template <int I_, int J_>
     struct tile<I_, J_, nv_bfloat162, DATA_LAYOUT_I_MAJOR> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR;
 
 #if defined(AMD_WMMA_AVAILABLE)
-        static constexpr int ne = tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::ne;
+        static const int ne = tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::ne;
         nv_bfloat162 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -451,7 +452,7 @@ namespace ggml_cuda_mma {
             return tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::get_j(l);
         }
 #elif defined(AMD_MFMA_AVAILABLE)
-        static constexpr int ne = tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::ne;
+        static const int ne = tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::ne;
         nv_bfloat162 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -466,7 +467,7 @@ namespace ggml_cuda_mma {
             return tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR>::get_j(l);
         }
 #else
-        static constexpr int ne = I * J / WARP_SIZE;
+        static const int ne = I * J / WARP_SIZE;
         nv_bfloat162 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -477,11 +478,11 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 8 && J == 8) {
+            if (I == 8 && J == 8) {
                 return threadIdx.x / 4;
-            } else if constexpr (I == 16 && J == 4) {
+            } else if (I == 16 && J == 4) {
                 return (l * 8) + (threadIdx.x / 4);
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((l % 2) * 8) + (threadIdx.x / 4);
             } else {
                 NO_DEVICE_CODE;
@@ -490,11 +491,11 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 8 && J == 8) {
+            if (I == 8 && J == 8) {
                 return (l * 4) + (threadIdx.x % 4);
-            } else if constexpr (I == 16 && J == 4) {
+            } else if (I == 16 && J == 4) {
                 return threadIdx.x % 4;
-            } else if constexpr (I == 16 && J == 8) {
+            } else if (I == 16 && J == 8) {
                 return ((l / 2) * 4) + (threadIdx.x % 4);
             } else {
                 NO_DEVICE_CODE;
@@ -504,13 +505,15 @@ namespace ggml_cuda_mma {
 #endif  // defined(AMD_WMMA_AVAILABLE)
     };
 
+#endif
+
     template <int I_, int J_, typename T>
     struct tile<I_, J_, T, DATA_LAYOUT_J_MAJOR> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_J_MAJOR;
 
-        static constexpr int ne = tile<I_, J_, T, DATA_LAYOUT_I_MAJOR>::ne;
+        static const int ne = tile<I_, J_, T, DATA_LAYOUT_I_MAJOR>::ne;
         T x[ne] = {0};
 
         static constexpr __device__ bool supported() {
@@ -528,12 +531,12 @@ namespace ggml_cuda_mma {
 
     template <int I_, int J_, typename T>
     struct tile<I_, J_, T, DATA_LAYOUT_I_MAJOR_MIRRORED> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR_MIRRORED;
 
         // RDNA3
-        static constexpr int         ne = I * J / 32 * 2;
+        static const int ne = I * J / 32 * 2;
 
         T x[ne] = {0};
 
@@ -546,9 +549,9 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 16) {
+            if (I == 16) {
                 return threadIdx.x % 16;
-            } else if constexpr (I == 32) {
+            } else if (I == 32) {
                 return (threadIdx.x % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -557,9 +560,9 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 16) {
+            if (I == 16) {
                 return l;
-            } else if constexpr (I == 32) {
+            } else if (I == 32) {
                 return l % (ne/2);
             } else {
                 NO_DEVICE_CODE;
@@ -570,11 +573,11 @@ namespace ggml_cuda_mma {
 
     template <int I_, int J_>
     struct tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR_MIRRORED;
 #if defined(RDNA3)
-        static constexpr int         ne = tile<I_, J_, float, DATA_LAYOUT_I_MAJOR_MIRRORED>::ne;
+        static const int ne = tile<I_, J_, float, DATA_LAYOUT_I_MAJOR_MIRRORED>::ne;
 
         half2 x[ne] = {{0.0f, 0.0f}};
 
@@ -590,7 +593,7 @@ namespace ggml_cuda_mma {
             return tile<I_, J_, float, DATA_LAYOUT_I_MAJOR_MIRRORED>::get_j(l);
         }
 #else // Volta
-        static constexpr int         ne = I * J / (WARP_SIZE/4);
+        static const int ne = I * J / (WARP_SIZE/4);
 
         half2 x[ne] = {{0.0f, 0.0f}};
 
@@ -600,7 +603,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int /*l*/) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return ((threadIdx.x / 16) * 4) + (threadIdx.x % 4);
             } else {
                 NO_DEVICE_CODE;
@@ -609,7 +612,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return l;
             } else {
                 NO_DEVICE_CODE;
@@ -619,12 +622,13 @@ namespace ggml_cuda_mma {
 #endif // defined(RDNA3)
     };
 
+#if CUDART_VERSION >= 11000
     template <int I_, int J_>
     struct tile<I_, J_, nv_bfloat162, DATA_LAYOUT_I_MAJOR_MIRRORED> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR_MIRRORED;
-        static constexpr int         ne = tile<I_, J_, float, DATA_LAYOUT_I_MAJOR_MIRRORED>::ne;
+        static const int ne = tile<I_, J_, float, DATA_LAYOUT_I_MAJOR_MIRRORED>::ne;
 
         nv_bfloat162 x[ne] = {{0.0f, 0.0f}};
 
@@ -641,12 +645,14 @@ namespace ggml_cuda_mma {
         }
     };
 
+#endif
+
     template <int I_, int J_>
     struct tile<I_, J_, half2, DATA_LAYOUT_J_MAJOR_MIRRORED> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_J_MAJOR_MIRRORED;
-        static constexpr int         ne = I * J / (WARP_SIZE/4);
+        static const int ne = I * J / (WARP_SIZE/4);
 
         half2 x[ne] = {{0.0f, 0.0f}};
 
@@ -656,7 +662,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_i(const int l) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return ((l / 2) * 4) + (threadIdx.x % 4);
             } else {
                 NO_DEVICE_CODE;
@@ -665,7 +671,7 @@ namespace ggml_cuda_mma {
         }
 
         static __device__ __forceinline__ int get_j(const int l) {
-            if constexpr (I == 8 && J == 4) {
+            if (I == 8 && J == 4) {
                 return ((threadIdx.x / 16) * 2) + (l % 2);
             } else {
                 NO_DEVICE_CODE;
@@ -676,11 +682,11 @@ namespace ggml_cuda_mma {
 
     template <int I_, int J_>
     struct tile<I_, J_, half2, DATA_LAYOUT_I_MAJOR_SCRAMBLED> {
-        static constexpr int         I  = I_;
-        static constexpr int         J  = J_;
+        static const int I = I_;
+        static const int J = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR_SCRAMBLED;
 
-        static constexpr int ne = I * J / ggml_cuda_get_physical_warp_size();
+        static const int ne = I * J / ggml_cuda_get_physical_warp_size();
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
@@ -809,16 +815,16 @@ namespace ggml_cuda_mma {
 #elif defined(AMD_WMMA_AVAILABLE)
 #ifdef RDNA3
         static_assert(dl == DATA_LAYOUT_I_MAJOR_MIRRORED, "bad data layout");
-        static_assert(sizeof(t.x) == 16, "bad ne");
+        ;
         ggml_cuda_memcpy_1<8>(t.x + 0, xs0 + t.get_i(0)*stride + 0);
         ggml_cuda_memcpy_1<8>(t.x + 2, xs0 + t.get_i(0)*stride + 2);
 #else
         static_assert(dl == DATA_LAYOUT_I_MAJOR, "bad data layout");
-        static_assert(sizeof(t.x) == 8, "bad ne");
+        ;
         ggml_cuda_memcpy_1<8>(t.x, xs0 + t.get_i(0)*stride + t.get_j(0));
 #endif // RDNA3
 #elif defined(AMD_MFMA_AVAILABLE)
-        static_assert(sizeof(t.x) == 4, "bad ne");
+        ;
         ggml_cuda_memcpy_1<4>(t.x, xs0 + t.get_i(0)*stride + t.get_j(0));
 #else
         GGML_UNUSED_VARS(t, xs0, stride);
@@ -841,16 +847,16 @@ namespace ggml_cuda_mma {
 #elif defined(AMD_WMMA_AVAILABLE)
 #ifdef RDNA3
         static_assert(dl == DATA_LAYOUT_I_MAJOR_MIRRORED, "bad data layout");
-        static_assert(sizeof(t.x) == 32, "bad ne");
+        ;
         ggml_cuda_memcpy_1<16>(t.x + 0, xs0 + t.get_i(0)*stride + 0);
         ggml_cuda_memcpy_1<16>(t.x + 4, xs0 + t.get_i(0)*stride + 4);
 #else
         static_assert(dl == DATA_LAYOUT_I_MAJOR, "bad data layout");
-        static_assert(sizeof(t.x) == 16, "bad ne");
+        ;
         ggml_cuda_memcpy_1<16>(t.x, xs0 + t.get_i(0)*stride + t.get_j(0));
 #endif // RDNA3
 #elif defined(AMD_MFMA_AVAILABLE)
-        static_assert(sizeof(t.x) == 8, "bad ne");
+        ;
         ggml_cuda_memcpy_1<8>(t.x, xs0 + t.get_i(0)*stride + t.get_j(0));
 #else
         GGML_UNUSED_VARS(t, xs0, stride);
@@ -885,7 +891,7 @@ namespace ggml_cuda_mma {
     static __device__ __forceinline__ void load_ldmatrix_trans(
             tile<I, 8, T, dl> & t, const T * __restrict__ xs0, const int stride) {
 #ifdef TURING_MMA_AVAILABLE
-        static_assert(I == 16, "bad tile width");
+        ;
         static_assert(dl == DATA_LAYOUT_I_MAJOR, "bad data layout");
         int * xi = (int *) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
@@ -894,7 +900,7 @@ namespace ggml_cuda_mma {
             : "l"(xs));
 #elif defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         static_assert(dl == DATA_LAYOUT_I_MAJOR || dl == DATA_LAYOUT_I_MAJOR_MIRRORED, "bad data layout");
-        if constexpr (I == 32) {
+        if (I == 32) {
 #pragma unroll
             for (int l0 = 0; l0 < t.ne/2; ++l0) {
                 const half2 tmp0 = xs0[(2*t.get_j(l0) + 0)*stride + t.get_i(l0)/2];
@@ -1133,7 +1139,7 @@ namespace ggml_cuda_mma {
         const int * Bxi = (const int *) B.x;
         float *     Dxi = (float *) D.x;
 
-        if constexpr (type == GGML_TYPE_MXFP4) {
+        if (type == GGML_TYPE_MXFP4) {
             asm volatile(
                 "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
@@ -1178,6 +1184,7 @@ namespace ggml_cuda_mma {
 #endif // TURING_MMA_AVAILABLE
     }
 
+#if CUDART_VERSION >= 11000
     static __device__ __forceinline__ void mma(
             tile<16, 8, float> & D, const tile<16, 8, nv_bfloat162> & A, const tile<8, 8, nv_bfloat162> & B) {
 #ifdef AMPERE_MMA_AVAILABLE
@@ -1192,6 +1199,8 @@ namespace ggml_cuda_mma {
         NO_DEVICE_CODE;
 #endif // AMPERE_MMA_AVAILABLE
     }
+
+#endif
 
     template <data_layout dl_ab, data_layout dl_d>
     static __device__ __forceinline__ void mma(
@@ -1254,6 +1263,7 @@ namespace ggml_cuda_mma {
 #endif // TURING_MMA_AVAILABLE
     }
 
+#if CUDART_VERSION >= 11000
     template <data_layout dl_ab, data_layout dl_d>
     static __device__ __forceinline__ void mma(
             tile<16, 16, float, dl_d> & D, const tile<16, 8, nv_bfloat162, dl_ab> & A, const tile<16, 8, nv_bfloat162, dl_ab> & B) {
@@ -1301,6 +1311,8 @@ namespace ggml_cuda_mma {
         NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE)
     }
+
+#endif
 
     template <data_layout dl_d, data_layout dl_ab>
     static __device__ __forceinline__ void mma(

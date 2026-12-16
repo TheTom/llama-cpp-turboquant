@@ -5,7 +5,6 @@
 #include "ggml-impl.h"
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -91,7 +90,6 @@
 #include "ggml-et.h"
 #endif
 
-namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
     try {
@@ -513,7 +511,7 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
         }
         fs::directory_iterator dir_it(search_path, fs::directory_options::skip_permission_denied);
         for (const auto & entry : dir_it) {
-            if (entry.is_regular_file(ec)) {
+            if (fs::is_regular_file(entry.status(ec))) {
                 auto filename = entry.path().filename();
                 auto ext = entry.path().extension();
                 if (filename.native().find(file_prefix) == 0 && ext == file_extension) {

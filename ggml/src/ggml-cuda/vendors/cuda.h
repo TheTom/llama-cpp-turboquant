@@ -26,3 +26,9 @@
 #define CUBLAS_COMPUTE_32F CUDA_R_32F
 #define cublasComputeType_t cudaDataType_t
 #endif // CUDART_VERSION < 11020
+
+#if CUDART_VERSION < 11020
+#ifndef CUDA_R_16BF
+#define CUDA_R_16BF ((cudaDataType_t) 18)
+#endif
+#endif

@@ -34,6 +34,52 @@ namespace hf_cache {
 
 namespace fs = std::filesystem;
 
+static fs::path hf_path_lexically_normal(const fs::path & path) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+    fs::path result;
+    for (const auto & part : path) {
+        if (part == "." || part.empty()) {
+            continue;
+        }
+        if (part == "..") {
+            if (!result.empty() && result != result.root_path() && result.filename() != "..") {
+                result = result.parent_path();
+            } else {
+                result /= part;
+            }
+        } else {
+            result /= part;
+        }
+    }
+    return result;
+#else
+    return path.lexically_normal();
+#endif
+}
+
+static fs::path hf_path_relative(const fs::path & path, const fs::path & base) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+    const fs::path normalized_path = hf_path_lexically_normal(fs::absolute(path));
+    const fs::path normalized_base = hf_path_lexically_normal(fs::absolute(base));
+    auto path_it = normalized_path.begin();
+    auto base_it = normalized_base.begin();
+    while (path_it != normalized_path.end() && base_it != normalized_base.end() && *path_it == *base_it) {
+        ++path_it;
+        ++base_it;
+    }
+    fs::path result;
+    for (; base_it != normalized_base.end(); ++base_it) {
+        result /= "..";
+    }
+    for (; path_it != normalized_path.end(); ++path_it) {
+        result /= *path_it;
+    }
+    return result;
+#else
+    return path.lexically_relative(base);
+#endif
+}
+
 static fs::path get_cache_directory() {
     static const fs::path cache = []() {
         struct {
@@ -166,8 +212,8 @@ static bool is_valid_subpath(const fs::path & path, const fs::path & subpath) {
     if (subpath.is_absolute()) {
         return false; // never do a / b with b absolute
     }
-    auto b = fs::absolute(path).lexically_normal();
-    auto t = (b / subpath).lexically_normal();
+    auto b = hf_path_lexically_normal(fs::absolute(path));
+    auto t = hf_path_lexically_normal(b / subpath);
     auto [b_end, _] = std::mismatch(b.begin(), b.end(), t.begin(), t.end());
 
     return b_end == b.end();
@@ -374,7 +420,7 @@ static std::string get_cached_ref(const fs::path & repo_path) {
     std::string fallback;
 
     for (const auto & entry : fs::directory_iterator(refs_path)) {
-        if (!entry.is_regular_file()) {
+        if (!fs::is_regular_file(entry.status())) {
             continue;
         }
         std::ifstream f(entry.path());
@@ -410,7 +456,7 @@ hf_files get_cached_files(const std::string & repo_id) {
     hf_files files;
 
     for (const auto & repo : fs::directory_iterator(cache_dir)) {
-        if (!repo.is_directory()) {
+        if (!fs::is_directory(repo.status())) {
             continue;
         }
         fs::path snapshots_path = repo.path() / "snapshots";
@@ -433,10 +479,10 @@ hf_files get_cached_files(const std::string & repo_id) {
             continue;
         }
         for (const auto & entry : fs::recursive_directory_iterator(commit_path)) {
-            if (!entry.is_regular_file() && !entry.is_symlink()) {
+            if (!fs::is_regular_file(entry.status()) && !fs::is_symlink(entry.symlink_status())) {
                 continue;
             }
-            fs::path path = entry.path().lexically_relative(commit_path);
+            fs::path path = hf_path_relative(entry.path(), commit_path);
 
             if (!path.empty()) {
                 hf_file file;
@@ -470,7 +516,7 @@ std::string finalize_file(const hf_file & file) {
     fs::create_directories(final_path.parent_path(), ec);
 
     if (!symlinks_disabled) {
-        fs::path target = fs::relative(local_path, final_path.parent_path(), ec);
+        fs::path target = hf_path_relative(local_path, final_path.parent_path());
         if (!ec) {
             fs::create_symlink(target, final_path, ec);
         }

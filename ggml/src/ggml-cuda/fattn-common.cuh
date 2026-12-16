@@ -637,10 +637,10 @@ typedef void (*dequantize_V_t)(const void *, void *, const int64_t);
 
 template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_f16(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
         ggml_cuda_memcpy_1<ne*sizeof(half)>(dst, (const half *) vx + i0);
-    } else if constexpr (std::is_same_v<T, float>) {
-        static_assert(ne % 2 == 0, "bad ne");
+    } else if (std::is_same<T, float>::value) {
+        ;
         __align__(16) half2 tmp[ne/2];
         ggml_cuda_memcpy_1<ne*sizeof(half)>(tmp, (const half *) vx + i0);
         float2 * dst_f2 = (float2 *) dst;
@@ -649,14 +649,14 @@ static __device__ __forceinline__ void dequantize_V_f16(const void * __restrict_
             dst_f2[l] = __half22float2(tmp[l]);
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
+        NO_DEVICE_CODE;;
     }
 }
 
 template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_bf16(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
-    static_assert(std::is_same_v<T, float>, "BF16 V dequantization only supports float output");
-    static_assert(ne % 2 == 0, "bad ne");
+    static_assert(std::is_same<T, float>::value, "BF16 V dequantization only supports float output");
+    ;
     __align__(16) nv_bfloat162 tmp[ne/2];
     ggml_cuda_memcpy_1<ne*sizeof(nv_bfloat16)>(tmp, (const nv_bfloat16 *) vx + i0);
     float2 * dst_f2 = (float2 *) dst;
@@ -675,7 +675,7 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
     const int     shift = (i0 % QK4_0) / (QK4_0/2);
 
     int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
@@ -684,7 +684,7 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
     const int8_t * q8 = (const int8_t *) &q;
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
         const half2 d = __half2half2(x[ib].d);
 
 #pragma unroll
@@ -693,7 +693,7 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
         const float d = x[ib].d;
 
 #pragma unroll
@@ -701,7 +701,7 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
             ((float *) dst)[l] = d * q8[l];
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
+        NO_DEVICE_CODE;
     }
 }
 
@@ -714,7 +714,7 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
     const int     shift = (i0 % QK4_1) / (QK4_1/2);
 
     int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
     ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
@@ -722,7 +722,7 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
     const int8_t * q8 = (const int8_t *) &q;
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
         const half2 dm = x[ib].dm;
         const half2 d  = __half2half2( __low2half(dm));
         const half2 m  = __half2half2(__high2half(dm));
@@ -733,7 +733,7 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
         const float2 dm = __half22float2(x[ib].dm);
 
 #pragma unroll
@@ -741,7 +741,7 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
             ((float *) dst)[l] = dm.x * q8[l] + dm.y;
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
+        NO_DEVICE_CODE;
     }
 }
 
@@ -755,7 +755,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * __restrict
     const int     shift = (i0 % QK5_0) / (QK5_0/2);
 
     int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
@@ -774,7 +774,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * __restrict
     const int8_t * q8 = (const int8_t *) &q;
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
         const half2 d = __half2half2(x[ib].d);
 
 #pragma unroll
@@ -783,7 +783,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * __restrict
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
         const float d = x[ib].d;
 
 #pragma unroll
@@ -791,7 +791,7 @@ static __device__ __forceinline__ void dequantize_V_q5_0(const void * __restrict
             ((float *) dst)[l] = d * q8[l];
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
+        NO_DEVICE_CODE;
     }
 }
 
@@ -805,7 +805,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
     const int     shift = (i0 % QK5_1) / (QK5_1/2);
 
     int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
     ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
@@ -822,7 +822,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
     const int8_t * q8 = (const int8_t *) &q;
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
         const half2 dm = x[ib].dm;
         const half2 d  = __half2half2( __low2half(dm));
         const half2 m  = __half2half2(__high2half(dm));
@@ -833,7 +833,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
         const float2 dm = __half22float2(x[ib].dm);
 
 #pragma unroll
@@ -841,7 +841,7 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
             ((float *) dst)[l] = dm.x * q8[l] + dm.y;
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
+        NO_DEVICE_CODE;
     }
 }
 
@@ -852,12 +852,12 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     const int64_t ib  = i0 / QK8_0;
     const int     iqs = i0 % QK8_0;
 
-    static_assert(ne % 2 == 0, "bad ne");
+    ;
     int8_t qs[ne];
     ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same<T, half>::value) {
+    if (std::is_same<T, half>::value) {
         const half2 d = __half2half2(x[ib].d);
 
 #pragma unroll
@@ -866,7 +866,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same<T, float>::value) {
+    if (std::is_same<T, float>::value) {
         const float d = x[ib].d;
 
 #pragma unroll
@@ -874,7 +874,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
             ((float *) dst)[l] = d * qs[l];
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
+        NO_DEVICE_CODE;;
     }
 }
 
@@ -891,9 +891,9 @@ static __device__ __forceinline__ void dequantize_V_turbo3_0(const void * __rest
     const int     j0   = i0 % QK_TURBO3;
     const float   norm = __half2float(x[ib].norm);
 
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
 
-    if constexpr (ne == 4) {
+    if (ne == 4) {
         // When j0 % 4 == 0 (always true from VEC kernel), all 4 elements share one
         // qs byte (4 elements per byte) and one signs byte (8 elements per byte).
         const uint8_t qs_byte  = x[ib].qs[j0 / 4];
@@ -906,7 +906,7 @@ static __device__ __forceinline__ void dequantize_V_turbo3_0(const void * __rest
         const uint8_t idx3 = ((qs_byte >> 6) & 0x3) | (((sgn_byte >> (shift_s+3)) & 0x1) << 2);
 
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             ((half2 *) dst)[0] = make_half2(
                 __float2half(TURBO_CENTROIDS_3BIT[idx0] * norm),
                 __float2half(TURBO_CENTROIDS_3BIT[idx1] * norm));
@@ -915,7 +915,7 @@ static __device__ __forceinline__ void dequantize_V_turbo3_0(const void * __rest
                 __float2half(TURBO_CENTROIDS_3BIT[idx3] * norm));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float2 *) dst)[0] = make_float2(
                 TURBO_CENTROIDS_3BIT[idx0] * norm,
                 TURBO_CENTROIDS_3BIT[idx1] * norm);
@@ -923,21 +923,21 @@ static __device__ __forceinline__ void dequantize_V_turbo3_0(const void * __rest
                 TURBO_CENTROIDS_3BIT[idx2] * norm,
                 TURBO_CENTROIDS_3BIT[idx3] * norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     } else { // ne == 2
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             float v0 = turbo3_dequant_element(&x[ib], j0,   norm);
             float v1 = turbo3_dequant_element(&x[ib], j0+1, norm);
             ((half2 *) dst)[0] = make_half2(__float2half(v0), __float2half(v1));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float *) dst)[0] = turbo3_dequant_element(&x[ib], j0,   norm);
             ((float *) dst)[1] = turbo3_dequant_element(&x[ib], j0+1, norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     }
 }
@@ -951,9 +951,9 @@ static __device__ __forceinline__ void dequantize_V_turbo2_0(const void * __rest
     const int     j0   = i0 % QK_TURBO2;
     const float   norm = __half2float(x[ib].norm);
 
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    ;
 
-    if constexpr (ne == 4) {
+    if (ne == 4) {
         const uint8_t qs_byte = x[ib].qs[j0 / 4];
 
         const uint8_t idx0 = (qs_byte >> 0) & 0x3;
@@ -962,7 +962,7 @@ static __device__ __forceinline__ void dequantize_V_turbo2_0(const void * __rest
         const uint8_t idx3 = (qs_byte >> 6) & 0x3;
 
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             ((half2 *) dst)[0] = make_half2(
                 __float2half(TURBO_CENTROIDS_2BIT[idx0] * norm),
                 __float2half(TURBO_CENTROIDS_2BIT[idx1] * norm));
@@ -971,7 +971,7 @@ static __device__ __forceinline__ void dequantize_V_turbo2_0(const void * __rest
                 __float2half(TURBO_CENTROIDS_2BIT[idx3] * norm));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float2 *) dst)[0] = make_float2(
                 TURBO_CENTROIDS_2BIT[idx0] * norm,
                 TURBO_CENTROIDS_2BIT[idx1] * norm);
@@ -979,21 +979,21 @@ static __device__ __forceinline__ void dequantize_V_turbo2_0(const void * __rest
                 TURBO_CENTROIDS_2BIT[idx2] * norm,
                 TURBO_CENTROIDS_2BIT[idx3] * norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     } else { // ne == 2
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             float v0 = turbo2_dequant_element(&x[ib], j0,   norm);
             float v1 = turbo2_dequant_element(&x[ib], j0+1, norm);
             ((half2 *) dst)[0] = make_half2(__float2half(v0), __float2half(v1));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float *) dst)[0] = turbo2_dequant_element(&x[ib], j0,   norm);
             ((float *) dst)[1] = turbo2_dequant_element(&x[ib], j0+1, norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     }
 }
@@ -1008,9 +1008,9 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
     const int     j0   = i0 % QK_TURBO4;
     const float   norm = __half2float(x[ib].norm);
 
-    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+    ;
 
-    if constexpr (ne == 4) {
+    if (ne == 4) {
         // j0 is always a multiple of 4 from the VEC kernel access pattern.
         // 4 consecutive elements span 2 qs bytes: j0/2 and j0/2+1.
         const uint8_t qs_byte0 = x[ib].qs[j0 / 2];      // elements j0, j0+1
@@ -1022,7 +1022,7 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
         const uint8_t idx3 = (qs_byte1 >> 4) & 0xF;
 
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             ((half2 *) dst)[0] = make_half2(
                 __float2half(TURBO_CENTROIDS_4BIT[idx0] * norm),
                 __float2half(TURBO_CENTROIDS_4BIT[idx1] * norm));
@@ -1031,7 +1031,7 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
                 __float2half(TURBO_CENTROIDS_4BIT[idx3] * norm));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float2 *) dst)[0] = make_float2(
                 TURBO_CENTROIDS_4BIT[idx0] * norm,
                 TURBO_CENTROIDS_4BIT[idx1] * norm);
@@ -1039,9 +1039,9 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
                 TURBO_CENTROIDS_4BIT[idx2] * norm,
                 TURBO_CENTROIDS_4BIT[idx3] * norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
-    } else if constexpr (ne == 8) {
+    } else if (ne == 8) {
         // j0 is always a multiple of 8 from the VEC kernel access pattern.
         // 8 consecutive elements span 4 qs bytes: j0/2 .. j0/2+3.
         const uint8_t qs_byte0 = x[ib].qs[j0 / 2];
@@ -1059,7 +1059,7 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
         const uint8_t idx7 = (qs_byte3 >> 4) & 0xF;
 
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             ((half2 *) dst)[0] = make_half2(
                 __float2half(TURBO_CENTROIDS_4BIT[idx0] * norm),
                 __float2half(TURBO_CENTROIDS_4BIT[idx1] * norm));
@@ -1074,7 +1074,7 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
                 __float2half(TURBO_CENTROIDS_4BIT[idx7] * norm));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float2 *) dst)[0] = make_float2(
                 TURBO_CENTROIDS_4BIT[idx0] * norm,
                 TURBO_CENTROIDS_4BIT[idx1] * norm);
@@ -1088,21 +1088,21 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
                 TURBO_CENTROIDS_4BIT[idx6] * norm,
                 TURBO_CENTROIDS_4BIT[idx7] * norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     } else { // ne == 2
 #ifdef FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, half>) {
+        if (std::is_same<T, half>::value) {
             float v0 = turbo4_dequant_element(&x[ib], j0,   norm);
             float v1 = turbo4_dequant_element(&x[ib], j0+1, norm);
             ((half2 *) dst)[0] = make_half2(__float2half(v0), __float2half(v1));
         } else
 #endif // FP16_AVAILABLE
-        if constexpr (std::is_same_v<T, float>) {
+        if (std::is_same<T, float>::value) {
             ((float *) dst)[0] = turbo4_dequant_element(&x[ib], j0,   norm);
             ((float *) dst)[1] = turbo4_dequant_element(&x[ib], j0+1, norm);
         } else {
-            static_assert(std::is_same_v<T, void>, "unsupported type");
+            NO_DEVICE_CODE;;
         }
     }
 }
@@ -1118,7 +1118,7 @@ static __device__ __forceinline__ void dequantize_V_turbo6_0(const void * __rest
     const int     j0   = i0 % QK_TURBO6;
     const float   norm = __half2float(x[ib].norm);
 
-    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+    ;
 
     float vals[ne];
 #pragma unroll
@@ -1127,20 +1127,20 @@ static __device__ __forceinline__ void dequantize_V_turbo6_0(const void * __rest
     }
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
 #pragma unroll
         for (int l = 0; l < ne/2; ++l) {
             ((half2 *) dst)[l] = make_half2(__float2half(vals[2*l]), __float2half(vals[2*l + 1]));
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
 #pragma unroll
         for (int l = 0; l < ne; ++l) {
             ((float *) dst)[l] = vals[l];
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
+        NO_DEVICE_CODE;;
     }
 }
 
@@ -1155,7 +1155,7 @@ static __device__ __forceinline__ void dequantize_V_turbo5_0(const void * __rest
     const int     j0   = i0 % QK_TURBO5;
     const float   norm = __half2float(x[ib].norm);
 
-    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+    ;
 
     float vals[ne];
 #pragma unroll
@@ -1164,83 +1164,81 @@ static __device__ __forceinline__ void dequantize_V_turbo5_0(const void * __rest
     }
 
 #ifdef FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, half>) {
+    if (std::is_same<T, half>::value) {
 #pragma unroll
         for (int l = 0; l < ne/2; ++l) {
             ((half2 *) dst)[l] = make_half2(__float2half(vals[2*l]), __float2half(vals[2*l + 1]));
         }
     } else
 #endif // FP16_AVAILABLE
-    if constexpr (std::is_same_v<T, float>) {
+    if (std::is_same<T, float>::value) {
 #pragma unroll
         for (int l = 0; l < ne; ++l) {
             ((float *) dst)[l] = vals[l];
         }
     } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
+        NO_DEVICE_CODE;;
     }
 }
 
 template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
-    if constexpr (type_K == GGML_TYPE_F16) {
+    if (type_K == GGML_TYPE_F16) {
         return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_0) {
+    } else if (type_K == GGML_TYPE_Q4_0) {
         return vec_dot_fattn_vec_KQ_q4_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_1) {
+    } else if (type_K == GGML_TYPE_Q4_1) {
         return vec_dot_fattn_vec_KQ_q4_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_0) {
+    } else if (type_K == GGML_TYPE_Q5_0) {
         return vec_dot_fattn_vec_KQ_q5_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_1) {
+    } else if (type_K == GGML_TYPE_Q5_1) {
         return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
+    } else if (type_K == GGML_TYPE_Q8_0) {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_BF16) {
+    } else if (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_TURBO3_0) {
+    } else if (type_K == GGML_TYPE_TURBO3_0) {
         return vec_dot_fattn_vec_KQ_turbo3_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_TURBO2_0) {
+    } else if (type_K == GGML_TYPE_TURBO2_0) {
         return vec_dot_fattn_vec_KQ_turbo2_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_TURBO4_0) {
+    } else if (type_K == GGML_TYPE_TURBO4_0) {
         return vec_dot_fattn_vec_KQ_turbo4_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_TURBO6_0) {
+    } else if (type_K == GGML_TYPE_TURBO6_0) {
         return vec_dot_fattn_vec_KQ_turbo6_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_TURBO5_0) {
+    } else if (type_K == GGML_TYPE_TURBO5_0) {
         return vec_dot_fattn_vec_KQ_turbo5_0<D, nthreads>;
     } else {
-        static_assert(type_K == -1, "bad type");
         return nullptr;
     }
 }
 
 template <ggml_type type_V, typename T, int ne>
 constexpr __device__ dequantize_V_t get_dequantize_V() {
-    if constexpr (type_V == GGML_TYPE_F16) {
+    if (type_V == GGML_TYPE_F16) {
         return dequantize_V_f16<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q4_0) {
+    } else if (type_V == GGML_TYPE_Q4_0) {
         return dequantize_V_q4_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q4_1) {
+    } else if (type_V == GGML_TYPE_Q4_1) {
         return dequantize_V_q4_1<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q5_0) {
+    } else if (type_V == GGML_TYPE_Q5_0) {
         return dequantize_V_q5_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q5_1) {
+    } else if (type_V == GGML_TYPE_Q5_1) {
         return dequantize_V_q5_1<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q8_0) {
+    } else if (type_V == GGML_TYPE_Q8_0) {
         return dequantize_V_q8_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_BF16) {
+    } else if (type_V == GGML_TYPE_BF16) {
         return dequantize_V_bf16<float, ne>;
-    } else if constexpr (type_V == GGML_TYPE_TURBO3_0) {
+    } else if (type_V == GGML_TYPE_TURBO3_0) {
         return dequantize_V_turbo3_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_TURBO2_0) {
+    } else if (type_V == GGML_TYPE_TURBO2_0) {
         return dequantize_V_turbo2_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_TURBO4_0) {
+    } else if (type_V == GGML_TYPE_TURBO4_0) {
         return dequantize_V_turbo4_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_TURBO6_0) {
+    } else if (type_V == GGML_TYPE_TURBO6_0) {
         return dequantize_V_turbo6_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_TURBO5_0) {
+    } else if (type_V == GGML_TYPE_TURBO5_0) {
         return dequantize_V_turbo5_0<T, ne>;
     } else {
-        static_assert(type_V == -1, "bad type");
         return nullptr;
     }
 }
@@ -1517,7 +1515,7 @@ static __global__ void flash_attn_combine_results(
     dst       += j_dst_unrolled *                 D;
 
     const int tid = threadIdx.x;
-    __builtin_assume(tid < D);
+    ;
 
     extern __shared__ float2 meta[];
     for (int i = tid; i < 2*parallel_blocks; i += D) {

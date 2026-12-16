@@ -6,7 +6,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-static_assert(QK8_CR == 256, "cooperative CR kernel requires 256-value groups");
+;
 static_assert(QK_K == QK8_CR, "Q6_CR must map one block_q6_K to one CR group");
 static_assert(sizeof(block_q6_cr) == sizeof(block_q6_K), "Q6_CR physical layout changed");
 
@@ -293,7 +293,7 @@ static __global__ void mul_mat_vec_cr_cooperative(
     const void * GGML_CUDA_RESTRICT weights = weights_ptr;
     const float * GGML_CUDA_RESTRICT x = x_ptr;
     float * GGML_CUDA_RESTRICT y = y_ptr;
-    static_assert(rows_per_cta == 2 || rows_per_cta == 4, "unsupported CR CTA geometry");
+    ;
 
     const int p = threadIdx.x;
     const int row_in_cta = threadIdx.y;

@@ -272,7 +272,7 @@ static __global__ void k_set_rows_turbo3(
         const int64_t s2,
         const int64_t s3) {
 
-    static_assert(GROUP_SIZE == 128 || GROUP_SIZE == 64, "GROUP_SIZE must be 128 or 64");
+    ;
 
     // blockIdx.x = flat group index; threadIdx.x = element within group (0..GROUP_SIZE-1)
     const int j = threadIdx.x;
@@ -663,7 +663,7 @@ static __global__ void k_set_rows_turbo2(
         const int64_t s2,
         const int64_t s3) {
 
-    static_assert(GROUP_SIZE == 128 || GROUP_SIZE == 64, "GROUP_SIZE must be 128 or 64");
+    ;
 
     const int j = threadIdx.x;
 

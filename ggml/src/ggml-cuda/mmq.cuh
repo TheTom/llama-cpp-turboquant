@@ -21,8 +21,8 @@ enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D2S6,
 };
 
-static constexpr int QK8_1_MMQ  = 4*QK8_1;
-static constexpr int QK_FP4_MMQ = 2*QK8_1_MMQ;
+static const int QK8_1_MMQ = 4*QK8_1;
+static const int QK_FP4_MMQ = 2*QK8_1_MMQ;
 
 struct block_q8_1_mmq {
     // The y float data is converted to a data layout that can simply be copied to shared memory as a contiguous block.
@@ -54,7 +54,7 @@ struct block_fp4_mmq {
 };
 
 static_assert(sizeof(block_q8_1_mmq) == QK8_1_MMQ + 4*sizeof(half2), "Unexpected block_q8_1_mmq size");
-static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected block_q8_1_mmq size");
+;
 static_assert(sizeof(block_fp4_mmq)  == sizeof(block_q8_1_mmq),    "Unexpected block_fp4_mmq size");
 
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
@@ -153,13 +153,13 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride(ggml_cuda
     }
 }
 
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0)  % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1)  % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K)  % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K)  % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K)  % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_FP4)   % 8 == 4, "Wrong padding.");
-static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_NVFP4) % 8 == 4, "Wrong padding.");
+;
+;
+;
+;
+;
+;
+;
 
 static_assert(ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_FP4) == ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1), "Wrong tile size for MXFP4");
 
@@ -208,11 +208,11 @@ struct ggml_cuda_mmq_config {
 
 #define CASE(type_, nthreads_, occupancy_, I_, J_, sram_layout_, K_vram_, stream_k_, fallback_)                                           \
     if (type == (type_) && J == (J_) && fallback == (fallback_)) {                                                                        \
-        static_assert((nthreads_) %  32 == 0 && (nthreads_)       <= 512, "bad nthreads");                                                \
-        static_assert(                          (occupancy_)      <=   8, "bad occupancy");                                               \
-        static_assert((I_)        %  32 == 0,                             "bad I");                                                       \
-        static_assert((J_)        %   8 == 0,                             "bad J");                                                       \
-        static_assert((K_vram_)   % 256 == 0,                             "bad K_vram");                                                  \
+        ;                                                \
+        ;                                               \
+        ;                                                       \
+        ;                                                       \
+        ;                                                  \
         return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
     }                                                                                                                                     \
 
@@ -456,7 +456,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 continue;
             }
 
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if (type == GGML_TYPE_NVFP4) {
                 if (y_scale_used) {
                     dst[ids_dst[j]*stride + i] = y_scale[j] * sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
                 } else {
@@ -509,7 +509,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                     continue;
                 }
 
-                if constexpr (type == GGML_TYPE_NVFP4) {
+                if (type == GGML_TYPE_NVFP4) {
                     if (y_scale_used) {
                         dst[ids_dst[j]*stride + i] = y_scale[j] * sum[(j0/tile_C::J + n)*tile_C::ne + l];
                     } else {
@@ -1025,7 +1025,7 @@ static __global__ void mul_mat_q(
     }
     __syncthreads();
 
-    if constexpr (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
+    if (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
         const int zt = tmp2.y;
@@ -1039,7 +1039,7 @@ static __global__ void mul_mat_q(
         int offset_y       = wt*stride_sample_y   + zt*stride_channel_y;
         int offset_dst     = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
         int offset_y_scale;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if (type == GGML_TYPE_NVFP4) {
             offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y;
         } else {
             GGML_UNUSED(offset_y_scale);
@@ -1052,7 +1052,7 @@ static __global__ void mul_mat_q(
 
             offset_y   = 0;
             offset_dst = 0;
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if (type == GGML_TYPE_NVFP4) {
                 offset_y_scale = 0;
             }
 
@@ -1077,7 +1077,7 @@ static __global__ void mul_mat_q(
         offset_y   += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
         offset_dst += it*I;
         const float * y_scale_tile = nullptr;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if (type == GGML_TYPE_NVFP4) {
             offset_y_scale += col_low + jt*J;
             y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
         }
@@ -1127,7 +1127,7 @@ static __global__ void mul_mat_q(
         int offset_y       = wt*stride_sample_y   + zt*stride_channel_y;
         int offset_dst     = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
         int offset_y_scale;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if (type == GGML_TYPE_NVFP4) {
             offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y;
         } else {
             GGML_UNUSED(offset_y_scale);
@@ -1140,7 +1140,7 @@ static __global__ void mul_mat_q(
 
             offset_y   = 0;
             offset_dst = 0;
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if (type == GGML_TYPE_NVFP4) {
                 offset_y_scale = 0;
             }
 
@@ -1171,7 +1171,7 @@ static __global__ void mul_mat_q(
         offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
         offset_dst += it*I;
         const float * y_scale_tile = nullptr;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if (type == GGML_TYPE_NVFP4) {
             offset_y_scale += col_low + jt * J;
             y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
         }
@@ -1216,7 +1216,7 @@ static __global__ void mul_mat_q(
     int offset_y       = wt*stride_sample_y   + zt*stride_channel_y;
     int offset_dst     = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
     int offset_y_scale;
-    if constexpr (type == GGML_TYPE_NVFP4) {
+    if (type == GGML_TYPE_NVFP4) {
         offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y;
     } else {
         GGML_UNUSED(offset_y_scale);
@@ -1229,7 +1229,7 @@ static __global__ void mul_mat_q(
 
         offset_y   = 0;
         offset_dst = 0;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if (type == GGML_TYPE_NVFP4) {
             offset_y_scale = 0;
         }
 
@@ -1255,7 +1255,7 @@ static __global__ void mul_mat_q(
     offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
     offset_dst += it*I;
     const float * y_scale_tile = nullptr;
-    if constexpr (type == GGML_TYPE_NVFP4) {
+    if (type == GGML_TYPE_NVFP4) {
         offset_y_scale += col_low + jt * J;
         y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
     }

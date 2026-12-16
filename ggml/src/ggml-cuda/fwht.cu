@@ -15,7 +15,7 @@ __global__ void fwht_cuda(const float * src, float * dst, const int64_t n_rows, 
     src += r * N;
     dst += r * N;
 
-    static constexpr int el_w = N / warp_size;
+    static const int el_w = N / warp_size;
     float     reg[el_w];
     const int lane = threadIdx.x;
 

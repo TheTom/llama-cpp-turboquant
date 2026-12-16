@@ -163,11 +163,11 @@ int main(int argc, char ** argv) {
             return 1;
         }
         for (const auto & entry : it) {
-            if (!entry.is_regular_file()) {
+            if (!std::filesystem::is_regular_file(entry.status())) {
                 continue;
             }
             // name is the relative path from dir, with forward slashes
-            const std::string name = entry.path().lexically_relative(dir).generic_string();
+            const std::string name = entry.path().string().substr(dir.string().size() + 1);
             assets.push_back({ name, entry.path() });
         }
 

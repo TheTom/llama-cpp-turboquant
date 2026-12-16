@@ -11,9 +11,13 @@
 #    include <dlfcn.h>
 #    include <unistd.h>
 #endif
-#include <filesystem>
-
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+#   include <experimental/filesystem>
+namespace fs = std::experimental::filesystem;
+#else
+#   include <filesystem>
 namespace fs = std::filesystem;
+#endif
 
 #ifdef _WIN32
 

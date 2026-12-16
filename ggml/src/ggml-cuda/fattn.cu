@@ -672,12 +672,12 @@ void ggml_cuda_kv_stream_resident_cache_mark_dirty(
 static uint32_t kv_stream_resident_layer(
         ggml_cuda_kv_stream_resident_cache * cache, const void * k_key) {
     GGML_ASSERT(cache != nullptr);
-    auto [it, inserted] = cache->layer_by_k.emplace(k_key, cache->next_layer);
-    if (inserted) {
+    const auto inserted = cache->layer_by_k.emplace(k_key, cache->next_layer);
+    if (inserted.second) {
         GGML_ASSERT(cache->next_layer < cache->layer_count);
         ++cache->next_layer;
     }
-    return it->second;
+    return inserted.first->second;
 }
 
 static bool kv_stream_page_mutable(
@@ -820,25 +820,25 @@ static kv_stream_native_partial_fn kv_stream_resolve_native_partial_for_v(ggml_t
             return &ggml_cuda_flash_attn_ext_vec_partial_case<
                 KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_F16>;
         case GGML_TYPE_Q4_0:
-            if constexpr (!k_is_turbo) {
+            if (!k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_Q4_0>;
             }
             return nullptr;
         case GGML_TYPE_Q4_1:
-            if constexpr (!k_is_turbo) {
+            if (!k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_Q4_1>;
             }
             return nullptr;
         case GGML_TYPE_Q5_0:
-            if constexpr (!k_is_turbo) {
+            if (!k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_Q5_0>;
             }
             return nullptr;
         case GGML_TYPE_Q5_1:
-            if constexpr (!k_is_turbo) {
+            if (!k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_Q5_1>;
             }
@@ -847,37 +847,37 @@ static kv_stream_native_partial_fn kv_stream_resolve_native_partial_for_v(ggml_t
             return &ggml_cuda_flash_attn_ext_vec_partial_case<
                 KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_Q8_0>;
         case GGML_TYPE_BF16:
-            if constexpr (!k_is_turbo) {
+            if (!k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_BF16>;
             }
             return nullptr;
         case GGML_TYPE_TURBO2_0:
-            if constexpr (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
+            if (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_TURBO2_0>;
             }
             return nullptr;
         case GGML_TYPE_TURBO3_0:
-            if constexpr (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
+            if (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_TURBO3_0>;
             }
             return nullptr;
         case GGML_TYPE_TURBO4_0:
-            if constexpr (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
+            if (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_TURBO4_0>;
             }
             return nullptr;
         case GGML_TYPE_TURBO5_0:
-            if constexpr (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
+            if (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_TURBO5_0>;
             }
             return nullptr;
         case GGML_TYPE_TURBO6_0:
-            if constexpr (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
+            if (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || k_is_turbo) {
                 return &ggml_cuda_flash_attn_ext_vec_partial_case<
                     KV_STREAM_HEAD_DIM, type_K, GGML_TYPE_TURBO6_0>;
             }
@@ -2562,7 +2562,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+    if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(ctx, dst)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2>(ctx, dst);
             return;
@@ -2570,14 +2570,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-    if constexpr (ncols2 <= 8) {
+    if (ncols2 <= 8) {
         if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2>(ctx, dst);
             return;
         }
     }
 
-    if constexpr (ncols2 <= 16) {
+    if (ncols2 <= 16) {
         if (Q->ne[1] <= 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2>(ctx, dst);
             return;
@@ -2638,7 +2638,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             return;
         }
 
-        if constexpr (DKQ <= 256) {
+        if (DKQ <= 256) {
             if (use_gqa_opt && gqa_ratio % 2 == 0) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2>(ctx, dst);
                 return;
@@ -2666,7 +2666,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         return;
     }
 
-    if constexpr (DKQ <= 256) {
+    if (DKQ <= 256) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);
     } else {
         GGML_ABORT("fatal error");

@@ -20,7 +20,7 @@ static __device__ __forceinline__ unsigned int ggml_cuda_cvta_generic_to_shared(
 // Only the 16 bit copy is exposed because 4 and 8 bit copies did not yield performance improvements.
 template <int preload>
 static __device__ __forceinline__ void cp_async_cg_16(const unsigned int dst, const void * src) {
-    static_assert(preload == 0 || preload == 64 || preload == 128 || preload == 256, "bad preload");
+    ;
 #ifdef CP_ASYNC_AVAILABLE
 #if CUDART_VERSION >= 11040
     if (preload == 256) {

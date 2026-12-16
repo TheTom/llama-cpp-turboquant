@@ -73,9 +73,9 @@ static __global__ void tq_prerotate_q8_1(
 
 // Fixed int8 centroid table: centroid_i8[i] = round(TQ4_CENTROIDS_WEIGHT[i] * 127 / 2.733)
 // Rescale factor to recover float centroids: 2.733 / 127
-static constexpr float TQ4_CENTROID_I8_RESCALE = 2.733f / 127.0f;
+static const float TQ4_CENTROID_I8_RESCALE = 2.733f / 127.0f;
 // TQ3_1S: kvalues_tq3[i] = round(TQ3_CENTROIDS[i] * 127 / 1.996684), so the rescale is 1.996684 / 127.
-static constexpr float TQ3_CENTROID_I8_RESCALE = 1.996684f / 127.0f;
+static const float TQ3_CENTROID_I8_RESCALE = 1.996684f / 127.0f;
 
 // TQ decode path: int8 dp4a on NVIDIA, CDNA, RDNA2 and RDNA3.0, scalar float elsewhere.
 // TQ3_1S takes dp4a on HIP only. GGML_TQ_DP4A=1/0 forces either path.
@@ -185,7 +185,7 @@ static __device__ __forceinline__ int64_t tq3_row_bytes(const int blocks_per_row
 template <ggml_type T>
 static __device__ __forceinline__ const uint8_t * tq3_block_at(const char * __restrict__ x_row, const int ib,
                                                               float & d0, float & d1) {
-    if constexpr (T == GGML_TYPE_TQ3_1S) {
+    if (T == GGML_TYPE_TQ3_1S) {
         const block_tq3_1s * blk = (const block_tq3_1s *) x_row + ib;
         d0 = __half2float(blk->d0);
         d1 = __half2float(blk->d1);
@@ -1061,7 +1061,7 @@ static void launch_tq4_1s_multi(
         int stride_col_y, int stride_col_dst, cudaStream_t stream) {
     // Two rows per warp from 3 columns, as for TQ3_1S. HIP only until it is measured on NVIDIA.
 #if defined(GGML_USE_HIP)
-    if constexpr (ncols_dst >= 3) {
+    if (ncols_dst >= 3) {
         launch_tq4_1s_multirow_impl<ncols_dst, 2>(
             src0_d, q8_buf, dst_d, ncols_x, nrows_x, stride_col_y, stride_col_dst, stream);
         return;
@@ -1113,7 +1113,7 @@ static void launch_tq3_1s_dp4a_multi(
         float * dst_d, int ncols_x, int nrows_x,
         int stride_col_y, int stride_col_dst, cudaStream_t stream) {
     // Two rows per warp pay from 3 columns up (measured on CDNA, RDNA2 and RDNA3).
-    if constexpr (ncols_dst >= 3) {
+    if (ncols_dst >= 3) {
         launch_tq3_1s_dp4a_multirow_impl<ncols_dst, 2, T>(
             src0_d, q8_buf, dst_d, ncols_x, nrows_x, stride_col_y, stride_col_dst, stream);
         return;

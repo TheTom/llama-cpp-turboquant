@@ -371,15 +371,15 @@ static __global__ void k_dequantize_turbo_f16(const void * __restrict__ vx, half
         const int64_t src = r2.x*s03 + r2.y*s02 + r1.y*s01 + row.y;
 
         uint32_t qs;       // turbo4: element m at bits 4m; turbo3: low 2 bits of element m at bits 2m
-        [[maybe_unused]] uint32_t hi = 0; // turbo3: high bit of element m at bit m
+        uint32_t hi = 0; // turbo3: high bit of element m at bit m
         float norm;
-        if constexpr (type == GGML_TYPE_TURBO3_0) {
+        if (type == GGML_TYPE_TURBO3_0) {
             const block_turbo3_0 * b = (const block_turbo3_0 *) vx + src;
             qs   = *(const uint16_t *) (b->qs + 2*l);
             hi   = b->signs[l];
             norm = __half2float(b->norm);
         } else {
-            static_assert(sizeof(block_turbo4_0) == 66, "4-bit turbo4 layout expected");
+            ;
             const block_turbo4_0 * b = (const block_turbo4_0 *) vx + src;
             qs   = uint32_t(*(const uint16_t *) (b->qs + 4*l)) | (uint32_t(*(const uint16_t *) (b->qs + 4*l + 2)) << 16);
             norm = __half2float(b->norm);

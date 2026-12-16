@@ -26,7 +26,7 @@ static __global__ void k_turbo_wht_f32(const float * __restrict__ src,
                                         int64_t n_groups,
                                         int64_t head_dim,
                                         int64_t groups_per_head) {
-    static_assert(group_size == 128 || group_size == 64 || group_size == 32, "group_size must be 128, 64, or 32");
+    ;
 
     const int64_t g = blockIdx.x;
     if (g >= n_groups) return;

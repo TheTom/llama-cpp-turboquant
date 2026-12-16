@@ -26,6 +26,29 @@
 
 namespace fs = std::filesystem;
 
+static fs::path server_path_lexically_normal(const fs::path & path) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+    fs::path result;
+    for (const auto & part : path) {
+        if (part == "." || part.empty()) {
+            continue;
+        }
+        if (part == "..") {
+            if (!result.empty() && result != result.root_path() && result.filename() != "..") {
+                result = result.parent_path();
+            } else {
+                result /= part;
+            }
+        } else {
+            result /= part;
+        }
+    }
+    return result;
+#else
+    return path.lexically_normal();
+#endif
+}
+
 //
 // internal helpers
 //
@@ -188,7 +211,7 @@ public:
         }
 
         // drop "." and ".." so they never reach git or the client
-        full = full.lexically_normal();
+        full = server_path_lexically_normal(full);
         // a trailing ".." normalizes to a path that ends with a separator
         if (!full.has_filename() && full != full.root_path()) {
             full = full.parent_path();
@@ -350,7 +373,7 @@ private:
     // a link can point back to an ancestor and loop forever, so it is never walked
     static bool is_link(const fs::directory_entry & entry) {
         std::error_code ec;
-        if (entry.is_symlink(ec) || ec) {
+        if (fs::is_symlink(entry.symlink_status(ec)) || ec) {
             return true;
         }
 #if defined(_WIN32)
@@ -427,7 +450,7 @@ private:
                 const fs::directory_entry & entry = *it;
                 const fs::path fname = entry.path().filename();
                 std::error_code tec;
-                const bool is_dir = entry.is_directory(tec);
+                const bool is_dir = fs::is_directory(entry.status(tec));
                 if (tec) continue;
                 if (is_dir) {
                     if (kind == list_kind::dirs || kind == list_kind::all) {
@@ -438,7 +461,7 @@ private:
                     if (!is_link(entry) && (max_depth == 0 || depth + 1 < max_depth)) {
                         stack.emplace_back(entry.path(), rel_dir / fname, depth + 1);
                     }
-                } else if (entry.is_regular_file(tec)) {
+                } else if (fs::is_regular_file(entry.status(tec))) {
                     if (kind == list_kind::files || kind == list_kind::all) {
                         result.push_back({path_to_utf8(rel_dir / fname), false});
                     }

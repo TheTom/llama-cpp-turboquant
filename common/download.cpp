@@ -21,6 +21,31 @@
 #include <thread>
 #include <vector>
 
+namespace fs = std::filesystem;
+
+static fs::path common_path_lexically_normal(const fs::path & path) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+    fs::path result;
+    for (const auto & part : path) {
+        if (part == "." || part.empty()) {
+            continue;
+        }
+        if (part == "..") {
+            if (!result.empty() && result != result.root_path() && result.filename() != "..") {
+                result = result.parent_path();
+            } else {
+                result /= part;
+            }
+        } else {
+            result /= part;
+        }
+    }
+    return result;
+#else
+    return path.lexically_normal();
+#endif
+}
+
 #include "http.h"
 
 #ifndef __EMSCRIPTEN__
@@ -1028,7 +1053,7 @@ bool common_download_remove(const std::string & hf_repo_with_tag) {
         if (fs::is_symlink(p, ec)) {
             auto target = fs::read_symlink(p, ec);
             if (!ec) {
-                blobs_to_check.push_back((p.parent_path() / target).lexically_normal());
+                blobs_to_check.push_back(common_path_lexically_normal(p.parent_path() / target));
             }
         }
     }
@@ -1054,7 +1079,7 @@ bool common_download_remove(const std::string & hf_repo_with_tag) {
         if (fs::is_symlink(p, ec)) {
             auto target = fs::read_symlink(p, ec);
             if (!ec) {
-                still_referenced.insert((p.parent_path() / target).lexically_normal().string());
+                still_referenced.insert(common_path_lexically_normal(p.parent_path() / target).string());
             }
         }
     }

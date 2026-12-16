@@ -410,7 +410,7 @@ static __device__ void no_device_code(
     GGML_UNUSED(no_device_code); // suppress unused function warning
 
 #if defined(GGML_USE_MUSA)
-    __builtin_unreachable();
+    ;
 #endif // defined(GGML_USE_MUSA)
 }
 
@@ -576,58 +576,41 @@ enum class block_reduce_method {
 template<block_reduce_method method_t, typename T>
 struct block_reduce_policy;
 
-template <typename T, typename... Ts>
-inline constexpr bool is_any = (std::is_same_v<T, Ts> || ...);
+template<int width = WARP_SIZE>
+static __device__ __forceinline__ half2 warp_reduce_max(half2 x);
 
-template<typename...>
-inline constexpr bool ggml_cuda_dependent_false_v = false;
-
-template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
-    static __device__ T reduce(T val) {
-        if constexpr(is_any<T, float, float2, half2, int>) {
-            return warp_reduce_sum(val);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
-        }
-    }
-
-    static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
-            return 0.0f;
-        } else if constexpr (std::is_same_v<T, float2>) {
-            return make_float2(0.0f, 0.0f);
-        } else if constexpr (std::is_same_v<T, half2>) {
-            return make_half2(0.0f, 0.0f);
-        } else if constexpr (std::is_same_v<T, int>) {
-            return 0;
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
-        }
-    }
+template <> struct block_reduce_policy<block_reduce_method::SUM, float> {
+    static __device__ float reduce(float val) { return warp_reduce_sum(val); }
+    static __device__ float sentinel() { return 0.0f; }
 };
 
-template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
-    static __device__ T reduce(T val) {
-        if constexpr (is_any<T, float, half2>) {
-            return warp_reduce_max(val);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
-        }
-    }
+template <> struct block_reduce_policy<block_reduce_method::SUM, float2> {
+    static __device__ float2 reduce(float2 val) { return warp_reduce_sum(val); }
+    static __device__ float2 sentinel() { return make_float2(0.0f, 0.0f); }
+};
 
-    static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
-            return -INFINITY;
-        } else if constexpr (std::is_same_v<T, half2>) {
-            return make_half2(-INFINITY, -INFINITY);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
-        }
-    }
+template <> struct block_reduce_policy<block_reduce_method::SUM, half2> {
+    static __device__ half2 reduce(half2 val) { return warp_reduce_sum(val); }
+    static __device__ half2 sentinel() { return make_half2(0.0f, 0.0f); }
+};
+
+template <> struct block_reduce_policy<block_reduce_method::SUM, int> {
+    static __device__ int reduce(int val) { return warp_reduce_sum(val); }
+    static __device__ int sentinel() { return 0; }
+};
+
+template <> struct block_reduce_policy<block_reduce_method::MAX, float> {
+    static __device__ float reduce(float val) { return warp_reduce_max(val); }
+    static __device__ float sentinel() { return -INFINITY; }
+};
+
+template <> struct block_reduce_policy<block_reduce_method::MAX, half2> {
+    static __device__ half2 reduce(half2 val) { return warp_reduce_max(val); }
+    static __device__ half2 sentinel() { return make_half2(-INFINITY, -INFINITY); }
 };
 
 template <block_reduce_method reduce_method_t, const unsigned int block_size_template = 0, typename T>
-static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
+static __device__ T block_reduce(T val, T * shared_vals) {
     // for multi-warp reductions, callers must not reuse shared_vals until all reads from this invocation have completed
     val                           = block_reduce_policy<reduce_method_t, T>::reduce(val);
     const unsigned int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
@@ -678,7 +661,7 @@ static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const hal
 #endif
 }
 
-template<int width = WARP_SIZE>
+template<int width>
 static __device__ __forceinline__ half2 warp_reduce_max(half2 x) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL || defined(GGML_USE_HIP)
 #pragma unroll
@@ -796,25 +779,25 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
         "The intent is for the parameter is only as a workaround if either one of the pointers is not properly aligned. "
         "If you use it to do more bytes per copy than ggml_cuda_max_cpy_bytes() the reads and writes may not be coalesced. "
         "Call ggml_cuda_memcpy_1 in a loop instead.");
-    if constexpr (alignment != 0) {
-        static_assert(nbytes % alignment == 0, "bad alignment");
+    if (alignment != 0) {
+        ;
     }
     constexpr int nb_per_cpy = alignment == 0 ? nbytes : alignment;
 
 #pragma unroll
     for (int i = 0; i < nbytes/nb_per_cpy; ++i) {
-        if constexpr (nb_per_cpy == 1) {
+        if (nb_per_cpy == 1) {
             ((char *) dst)[i] = ((const char *) src)[i];
-        } else if constexpr (nb_per_cpy == 2) {
+        } else if (nb_per_cpy == 2) {
             ((short *) dst)[i] = ((const short *) src)[i];
-        } else if constexpr (nb_per_cpy == 4) {
+        } else if (nb_per_cpy == 4) {
             ((int *) dst)[i] = ((const int *) src)[i];
-        } else if constexpr (nb_per_cpy == 8) {
+        } else if (nb_per_cpy == 8) {
             ((int2 *) dst)[i] = ((const int2 *) src)[i];
-        } else if constexpr (nb_per_cpy == 16) {
+        } else if (nb_per_cpy == 16) {
             ((int4 *) dst)[i] = ((const int4 *) src)[i];
         } else {
-            static_assert(nbytes == 0 && nbytes == -1, "bad nbytes");
+            ;
         }
     }
 }
@@ -883,7 +866,7 @@ __device__ __forceinline__ uint8_t ggml_cuda_float_to_fp4_e2m1(float x, float e)
     float         ax       = fabsf(x) * e;
 
     // Positive LUT
-    static constexpr float pos_lut[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    static const float pos_lut[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
 
     int   best_i   = 0;
     float best_err = fabsf(ax - pos_lut[0]);
@@ -967,80 +950,80 @@ struct ggml_cuda_type_traits;
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_F16> {
-    static constexpr int qk = 1;
-    static constexpr int qr = 1;
+    static const int qk = 1;
+    static const int qr = 1;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q1_0> {
-    static constexpr int qk = QK1_0;
-    static constexpr int qr = QR1_0;
-    static constexpr int qi = QI1_0;
+    static const int qk = QK1_0;
+    static const int qr = QR1_0;
+    static const int qi = QI1_0;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
-    static constexpr int qk = QK2_0;
-    static constexpr int qr = QR2_0;
-    static constexpr int qi = QI2_0;
+    static const int qk = QK2_0;
+    static const int qr = QR2_0;
+    static const int qi = QI2_0;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
-    static constexpr int qk = QK4_0;
-    static constexpr int qr = QR4_0;
-    static constexpr int qi = QI4_0;
+    static const int qk = QK4_0;
+    static const int qr = QR4_0;
+    static const int qi = QI4_0;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_1> {
-    static constexpr int qk = QK4_1;
-    static constexpr int qr = QR4_1;
-    static constexpr int qi = QI4_1;
+    static const int qk = QK4_1;
+    static const int qr = QR4_1;
+    static const int qi = QI4_1;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q5_0> {
-    static constexpr int qk = QK5_0;
-    static constexpr int qr = QR5_0;
-    static constexpr int qi = QI5_0;
+    static const int qk = QK5_0;
+    static const int qr = QR5_0;
+    static const int qi = QI5_0;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q5_1> {
-    static constexpr int qk = QK5_1;
-    static constexpr int qr = QR5_1;
-    static constexpr int qi = QI5_1;
+    static const int qk = QK5_1;
+    static const int qr = QR5_1;
+    static const int qi = QI5_1;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q8_0> {
-    static constexpr int qk = QK8_0;
-    static constexpr int qr = QR8_0;
-    static constexpr int qi = QI8_0;
+    static const int qk = QK8_0;
+    static const int qr = QR8_0;
+    static const int qi = QI8_0;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_TQ4_1S> {
-    static constexpr int qk = QK_TQ4_1S;
-    static constexpr int qr = 1;              // QR_TQ4_1S
-    static constexpr int qi = QK_TQ4_1S / 4;  // = QK/(4*QR): 8 int8-quads per block
+    static const int qk = QK_TQ4_1S;
+    static const int qr = 1;              // QR_TQ4_1S
+    static const int qi = QK_TQ4_1S / 4;  // = QK/(4*QR): 8 int8-quads per block
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_TQ3_1S> {
-    static constexpr int qk = QK_TQ3_0;
-    static constexpr int qr = 1;              // QR_TQ3_1S
+    static const int qk = QK_TQ3_0;
+    static const int qr = 1;              // QR_TQ3_1S
     // Not the ggml QI convention (a TQ3_1S block holds 3 uint32 of qs): this is the
     // loader's int8-quad count per block, as for TQ4_1S. Only the MMQ loader reads it.
-    static constexpr int qi = QK_TQ3_0 / 4;   // = QK/(4*QR): 8 int8-quads per block
+    static const int qi = QK_TQ3_0 / 4;   // = QK/(4*QR): 8 int8-quads per block
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_TQ3_4S> {
-    static constexpr int qk = QK_TQ3_4S;
-    static constexpr int qr = 1;
-    static constexpr int qi = QK_TQ3_4S / 4;  // 32 int8-quads per super-block
+    static const int qk = QK_TQ3_4S;
+    static const int qr = 1;
+    static const int qi = QK_TQ3_4S / 4;  // 32 int8-quads per super-block
 };
 
 // TQ3_4S: the two half-block scales of 32-value sub-block `sub` (0..3) of a super-block, d*q/63. The
@@ -1057,114 +1040,114 @@ static __device__ __forceinline__ float2 tq3_4s_sub_scales(const block_tq3_4s * 
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
-    static constexpr int qk = QK_MXFP4;
-    static constexpr int qr = QR_MXFP4;
-    static constexpr int qi = QI_MXFP4;
+    static const int qk = QK_MXFP4;
+    static const int qr = QR_MXFP4;
+    static const int qi = QI_MXFP4;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
-    static constexpr int qk = QK_NVFP4;
-    static constexpr int qr = QR_NVFP4;
-    static constexpr int qi = QI_NVFP4;
+    static const int qk = QK_NVFP4;
+    static const int qr = QR_NVFP4;
+    static const int qi = QI_NVFP4;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_K;
-    static constexpr int qi = QI2_K;
+    static const int qk = QK_K;
+    static const int qr = QR2_K;
+    static const int qi = QI2_K;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q3_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_K;
-    static constexpr int qi = QI3_K;
+    static const int qk = QK_K;
+    static const int qr = QR3_K;
+    static const int qi = QI3_K;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_K;
-    static constexpr int qi = QI4_K;
+    static const int qk = QK_K;
+    static const int qr = QR4_K;
+    static const int qi = QI4_K;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q5_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR5_K;
-    static constexpr int qi = QI5_K;
+    static const int qk = QK_K;
+    static const int qr = QR5_K;
+    static const int qi = QI5_K;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q6_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR6_K;
-    static constexpr int qi = QI6_K;
+    static const int qk = QK_K;
+    static const int qr = QR6_K;
+    static const int qi = QI6_K;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_XXS;
-    static constexpr int qi = QI2_XXS;
+    static const int qk = QK_K;
+    static const int qr = QR2_XXS;
+    static const int qi = QI2_XXS;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_XS;
-    static constexpr int qi = QI2_XS;
+    static const int qk = QK_K;
+    static const int qr = QR2_XS;
+    static const int qi = QI2_XS;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_S;
-    static constexpr int qi = QI2_S;
+    static const int qk = QK_K;
+    static const int qr = QR2_S;
+    static const int qi = QI2_S;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_XXS;
-    static constexpr int qi = QI3_XXS;
+    static const int qk = QK_K;
+    static const int qr = QR3_XXS;
+    static const int qi = QI3_XXS;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ1_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR1_S;
-    static constexpr int qi = QI1_S;
+    static const int qk = QK_K;
+    static const int qr = QR1_S;
+    static const int qi = QI1_S;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ1_M> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR1_M;
-    static constexpr int qi = QI1_M;
+    static const int qk = QK_K;
+    static const int qr = QR1_M;
+    static const int qi = QI1_M;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
-    static constexpr int qk = QK4_NL;
-    static constexpr int qr = QR4_NL;
-    static constexpr int qi = QI4_NL;
+    static const int qk = QK4_NL;
+    static const int qr = QR4_NL;
+    static const int qi = QI4_NL;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_XS;
-    static constexpr int qi = QI4_XS;
+    static const int qk = QK_K;
+    static const int qr = QR4_XS;
+    static const int qi = QI4_XS;
 };
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_S;
-    static constexpr int qi = QI3_S;
+    static const int qk = QK_K;
+    static const int qr = QR3_S;
+    static const int qi = QI3_S;
 };
 
 //////////////////////
@@ -1356,7 +1339,9 @@ struct ggml_cuda_concurrent_event {
         const int64_t       join_start = (int64_t) join_t->data;
         const int64_t       join_end   = join_start + ggml_nbytes(join_t);
 
-        for (const auto & [tensor, stream] : stream_mapping) {
+        for (auto it = stream_mapping.begin(); it != stream_mapping.end(); ++it) {
+            const auto & tensor = it->first;
+            const auto & stream = it->second;
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
             const int64_t       t_start = (int64_t) t->data;
             const int64_t       t_end   = t_start + ggml_nbytes(t);
@@ -1377,7 +1362,9 @@ struct ggml_cuda_concurrent_event {
 
         bool writes_overlap = false;
         bool dependent_srcs = false;
-        for (const auto & [tensor, stream] : stream_mapping) {
+        for (auto it = stream_mapping.begin(); it != stream_mapping.end(); ++it) {
+            const auto & tensor = it->first;
+            const auto & stream = it->second;
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
             const int64_t       t_start = (int64_t) t->data;
             const int64_t       t_end   = t_start + ggml_nbytes(t);
@@ -1603,7 +1590,8 @@ struct ggml_backend_cuda_context {
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
     bool any_cuda_graph_enabled() const {
-        for (const auto & [key, graph] : cuda_graphs) {
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            const auto & graph = it->second;
             if (graph && graph->is_enabled()) {
                 return true;
             }
@@ -1613,7 +1601,8 @@ struct ggml_backend_cuda_context {
 
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const {
-        for (const auto & [key, graph] : cuda_graphs) {
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            const auto & graph = it->second;
             if (graph && graph->instance != nullptr) {
                 return true;
             }

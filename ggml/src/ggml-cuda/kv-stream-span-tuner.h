@@ -16,7 +16,7 @@ public:
         trial_samples_(std::max<uint32_t>(trial_samples, 1)),
         minimum_relative_gain_(
                 std::isfinite(minimum_relative_gain) ?
-                    std::clamp(minimum_relative_gain, 0.0, 0.999) : 0.005),
+                    std::max(0.0, std::min(minimum_relative_gain, 0.999)) : 0.005),
         warmup_samples_(warmup_samples) {
     }
 

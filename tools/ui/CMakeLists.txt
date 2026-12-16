@@ -76,6 +76,10 @@ else()
 
     add_executable(llama-ui-embed embed.cpp)
     target_compile_features(llama-ui-embed PRIVATE cxx_std_17)
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_include_directories(llama-ui-embed PRIVATE "${PROJECT_SOURCE_DIR}/.cuda10-stub-include")
+        target_link_libraries(llama-ui-embed PRIVATE stdc++fs)
+    endif()
     set_target_properties(llama-ui-embed PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     )

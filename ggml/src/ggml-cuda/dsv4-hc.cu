@@ -2,14 +2,14 @@
 #include "dsv4-hc.cuh"
 
 
-static constexpr int DSV4_HC = 4;
-static constexpr int DSV4_HC_SQ = DSV4_HC * DSV4_HC; // 16
-static constexpr int ELEMS_PER_MATRIX = DSV4_HC_SQ;
-static constexpr int TOKENS_PER_WARP = 32 / ELEMS_PER_MATRIX; // 2
-static constexpr int WARPS_PER_BLOCK = 4;
-static constexpr int BLOCK_SIZE = WARPS_PER_BLOCK * 32; // 128
-static constexpr int TOKENS_PER_BLOCK = WARPS_PER_BLOCK * TOKENS_PER_WARP; // 8
-static constexpr unsigned MASK_FULL = 0xFFFFFFFF;
+static const int DSV4_HC = 4;
+static const int DSV4_HC_SQ = DSV4_HC * DSV4_HC; // 16
+static const int ELEMS_PER_MATRIX = DSV4_HC_SQ;
+static const int TOKENS_PER_WARP = 32 / ELEMS_PER_MATRIX; // 2
+static const int WARPS_PER_BLOCK = 4;
+static const int BLOCK_SIZE = WARPS_PER_BLOCK * 32; // 128
+static const int TOKENS_PER_BLOCK = WARPS_PER_BLOCK * TOKENS_PER_WARP; // 8
+static const unsigned MASK_FULL = 0xFFFFFFFF;
 
 // Warp-level 4x4 sinkhorn normalization.
 // 16 threads = one 4x4 matrix.  2 matrices per warp (lanes 0-15, 16-31).
