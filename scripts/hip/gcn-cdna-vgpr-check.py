@@ -58,25 +58,37 @@ def main():
         sys.exit(1)
 
     log_file = sys.argv[1]
+    # name -> max total VGPRs (VGPRs + spill) allowed while ignored, None = no cap
     ignored = {
-        '_ZL21gated_linear_attn_f32ILi128EEviiiifPKfS1_S1_S1_S1_Pf',
-        '_ZL13rwkv_wkv7_f32ILi128EEviiiiPKfS1_S1_S1_S1_S1_S1_Pf',
-        '_ZL12rwkv_wkv_f32ILi128EEviiiiPKfS1_S1_S1_S1_S1_Pf',
-        '_ZL9mul_mat_qIL9ggml_type10ELi64ELb1EEvPKcPKiS4_S4_PfS5_PKf15HIP_vector_typeIjLj3EEiiiiiS9_S9_iiiS9_S9_iiiS9_',
-        '_ZL9mul_mat_qIL9ggml_type42ELi128ELb1EEvPKcPKiS4_S4_PfS5_PKf15HIP_vector_typeIjLj3EEiiiiiS9_S9_iiiS9_S9_iiiS9_',
-        # TurboQuant KV vector flash-attention, D=128, ncols=2, K=turbo3, V=q8_0: 259 VGPRs (255 + 4 spilled)
-        '_ZL18flash_attn_ext_vecILi128ELi2EL9ggml_type44ELS0_8ELb0EEvPKcS2_S2_S2_S2_PKiPfP15HIP_vector_typeIfLj2EEffffjfiS6_IjLj3EEiiiiiiiiiiiliiliiiiil',
-        '_ZL18flash_attn_ext_vecILi128ELi2EL9ggml_type44ELS0_8ELb1EEvPKcS2_S2_S2_S2_PKiPfP15HIP_vector_typeIfLj2EEffffjfiS6_IjLj3EEiiiiiiiiiiiliiliiiiil',
+        '_ZL21gated_linear_attn_f32ILi128EEviiiifPKfS1_S1_S1_S1_Pf': None,
+        '_ZL13rwkv_wkv7_f32ILi128EEviiiiPKfS1_S1_S1_S1_S1_S1_Pf': None,
+        '_ZL12rwkv_wkv_f32ILi128EEviiiiPKfS1_S1_S1_S1_S1_Pf': None,
+        '_ZL9mul_mat_qIL9ggml_type10ELi64ELb1EEvPKcPKiS4_S4_PfS5_PKf15HIP_vector_typeIjLj3EEiiiiiS9_S9_iiiS9_S9_iiiS9_': None,
+        '_ZL9mul_mat_qIL9ggml_type42ELi128ELb1EEvPKcPKiS4_S4_PfS5_PKf15HIP_vector_typeIjLj3EEiiiiiS9_S9_iiiS9_S9_iiiS9_': None,
+        # TurboQuant KV vector flash-attention, D=128, ncols=2, K=turbo3, V=q8_0: 259 VGPRs (255 + 4 spilled), capped there so more spill fails
+        '_ZL18flash_attn_ext_vecILi128ELi2EL9ggml_type44ELS0_8ELb0EEvPKcS2_S2_S2_S2_PKiPfP15HIP_vector_typeIfLj2EEffffjfiS6_IjLj3EEiiiiiiiiiiiliiliiiiil': 259,
+        '_ZL18flash_attn_ext_vecILi128ELi2EL9ggml_type44ELS0_8ELb1EEvPKcS2_S2_S2_S2_PKiPfP15HIP_vector_typeIfLj2EEffffjfiS6_IjLj3EEiiiiiiiiiiiliiliiiiil': 259,
     }
 
     functions = parse_log_file(log_file)
     found_issues = False
 
+    # a failed build or a build without GGML_HIP_EXPORT_METRICS has no VGPR remarks, so nothing can be checked
+    if not any(int(data['vgprs']) > 0 for data in functions.values()):
+        print(f"Error: no VGPR usage remarks in {log_file}, the build failed or GGML_HIP_EXPORT_METRICS is off", file=sys.stderr)  # noqa: NP100
+        sys.exit(1)
+
+    def is_ignored(func_name, total_vgprs):
+        if func_name not in ignored:
+            return False
+        cap = ignored[func_name]
+        return cap is None or total_vgprs <= cap
+
     # First print all ignored functions (deduplicated)
     printed_ignored = set()
     for func_name, data in sorted(functions.items()):
         total_vgprs = int(data['vgprs']) + int(data['spill'])
-        if total_vgprs > 256 and func_name in ignored and func_name not in printed_ignored:
+        if total_vgprs > 256 and is_ignored(func_name, total_vgprs) and func_name not in printed_ignored:
             location = data.get('location', log_file)
             print(f"{location}: {func_name} - Total VGPRs: {total_vgprs} ({data['vgprs']} + {data['spill']}) [IGNORED]")  # noqa: NP100
             printed_ignored.add(func_name)
@@ -84,15 +96,11 @@ def main():
     # Then print new functions with issues in red
     for func_name, data in sorted(functions.items()):
         total_vgprs = int(data['vgprs']) + int(data['spill'])
-        if total_vgprs > 256 and func_name not in ignored:
-            status = "[IGNORED]" if func_name in ignored else ""
+        if total_vgprs > 256 and not is_ignored(func_name, total_vgprs):
+            status = f"[OVER IGNORE CAP {ignored[func_name]}]" if func_name in ignored else ""
             location = data.get('location', log_file)
-            # Print in red if not ignored
-            color_code = "\033[91m" if func_name not in ignored else ""
-            reset_code = "\033[0m" if func_name not in ignored else ""
-            print(f"{color_code}{location}: {func_name} - Total VGPRs: {total_vgprs} ({data['vgprs']} + {data['spill']}) {status}{reset_code}")  # noqa: NP100
-            if func_name not in ignored:
-                found_issues = True
+            print(f"\033[91m{location}: {func_name} - Total VGPRs: {total_vgprs} ({data['vgprs']} + {data['spill']}) {status}\033[0m")  # noqa: NP100
+            found_issues = True
 
     sys.exit(1 if found_issues else 0)
 
