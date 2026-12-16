@@ -4836,6 +4836,69 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// GGML_PREC_F32 with a F16/BF16 src0: the result 2^-12 is lost if src1 is rounded to the src0 type
+struct test_mul_mat_prec_f32 : public test_mul_mat {
+    static constexpr float eps = 1.0f/4096.0f;
+
+    test_mul_mat_prec_f32(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",prec=f32";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+        return out;
+    }
+
+    // compare only the output node
+    bool run_whole_graph() override { return true; }
+
+    // the CPU backend rounds src1 too, so compare with the exact result and not with the CPU
+    double err(const float * a, const float * b, size_t n_values) override {
+        GGML_UNUSED(b);
+        double max_rel = 0.0;
+        for (size_t i = 0; i < n_values; ++i) {
+            max_rel = std::max(max_rel, std::abs(double(a[i]) - eps)/eps);
+        }
+        return max_rel;
+    }
+
+    // only checked on HIP: cuBLAS runs in TF32 mode (cublasSetMathMode) and rounds too
+    double max_err(ggml_backend_t backend) override {
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(reg_name, "ROCm") == 0 ? 1e-3 : INFINITY;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_a = strcmp(t->name, "a") == 0;
+            if (!is_a && strcmp(t->name, "b") != 0) {
+                continue;
+            }
+            const int64_t n = ggml_nelements(t);
+            std::vector<float> data(n, 0.0f);
+            for (int64_t i = 0; i < n; i += t->ne[0]) {
+                data[i]     = is_a ?  1.0f : 1.0f + eps;
+                data[i + 1] = is_a ? -1.0f : 1.0f;
+            }
+            if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> data_f16(n);
+                ggml_fp32_to_fp16_row(data.data(), data_f16.data(), n);
+                ggml_backend_tensor_set(t, data_f16.data(), 0, n*sizeof(ggml_fp16_t));
+            } else if (t->type == GGML_TYPE_BF16) {
+                std::vector<ggml_bf16_t> data_bf16(n);
+                ggml_fp32_to_bf16_row(data.data(), data_bf16.data(), n);
+                ggml_backend_tensor_set(t, data_bf16.data(), 0, n*sizeof(ggml_bf16_t));
+            } else {
+                ggml_backend_tensor_set(t, data.data(), 0, n*sizeof(float));
+            }
+        }
+    }
+};
+
 enum class cr_activation_pattern {
     RANDOM,
     ZERO,
@@ -10020,6 +10083,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_cr(
             type_a, 33, 1, 1024, cr_activation_pattern::RANDOM,
             {1, 1}, {1, 1}, true));
+    }
+
+    // 17 columns is above the mmf limit; 4096 rows is above the RDNA4 mmvf narrow-weight limit
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t m : {32, 4096}) {
+            test_cases.emplace_back(new test_mul_mat_prec_f32(type_a, m, 17, 64));
+        }
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));

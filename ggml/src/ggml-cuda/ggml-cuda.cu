@@ -2910,6 +2910,11 @@ static void ggml_cuda_mul_mat_f_chunked(ggml_backend_cuda_context & ctx,
     }
 }
 
+// mmf casts src1 to the src0 type, so it cannot keep the F32 precision requested for a F16/BF16 src0
+static bool ggml_cuda_mul_mat_needs_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return dst->op_params[0] == GGML_PREC_F32 && src0->type != GGML_TYPE_F32;
+}
+
 // The mixed-arch chunked-mmf workaround applies only to a 2D float GEMM whose src0 meets
 // mmf's structural preconditions (checked with a representative 16-column batch).
 static bool ggml_cuda_can_chunk_mmf(ggml_backend_cuda_context & ctx,
@@ -2924,6 +2929,9 @@ static bool ggml_cuda_can_chunk_mmf(ggml_backend_cuda_context & ctx,
         return false;
     }
     if (ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    if (ggml_cuda_mul_mat_needs_f32_src1(src0, dst)) {
         return false;
     }
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
@@ -2982,7 +2990,9 @@ static bool ggml_cuda_can_chunk_mmvf(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, /*ne11=*/MMVF_MAX_BATCH_SIZE);
+    // mmvf is the only F32-precision kernel here for a F16/BF16 src0: ne11 = 1 checks the layout only and skips the speed limit for wide weights
+    const int64_t ne11 = ggml_cuda_mul_mat_needs_f32_src1(src0, dst) ? 1 : MMVF_MAX_BATCH_SIZE;
+    return ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11);
 }
 
 
