@@ -139,7 +139,8 @@ std::string common_fit_params_args(
                 if (id > 0) {
                     args += ",";
                 }
-                args += string_format("%" PRIu32, uint32_t(mparams.tensor_split[id]));
+                // the split can be fractional: truncating it to an integer changes the placement
+                args += string_format("%.9g", (double) mparams.tensor_split[id]);
             }
         }
     }

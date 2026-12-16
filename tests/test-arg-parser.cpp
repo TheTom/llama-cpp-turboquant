@@ -569,6 +569,21 @@ static void test(void) {
             assert(parsed.tensor_split[1] == 1.0f);
             assert(parsed.no_extra_bufts == true);
         }
+
+        // a fractional split has to survive: truncating it to an integer changes the placement
+        {
+            std::vector<float> split(llama_max_devices(), 0.0f);
+            split[0] = 0.75f;
+            split[1] = 0.25f;
+
+            const std::string args = split_to_args(split, false);
+            assert(args.find("-ts 0.75,0.25") != std::string::npos);
+
+            common_params parsed;
+            replay(args, parsed);
+            assert(parsed.tensor_split[0] == 0.75f);
+            assert(parsed.tensor_split[1] == 0.25f);
+        }
     }
 
     printf("test-arg-parser: test download functions\n\n");
