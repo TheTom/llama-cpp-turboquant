@@ -67,6 +67,8 @@ llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
 llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF -c 32768 -ngl 99 -ctk q8_0 -ctv turbo3
 ```
 
+For Qwen3.5-2B on the Jetson Nano, see [README-JETSON-NANO.md](README-JETSON-NANO.md).
+
 <table align="center">
     <tr>
         <td align="center" width=50%>
