@@ -66,6 +66,7 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
+#include "ggml-cuda/turbo-innerq.cuh"
 #include "ggml-cuda/turbo-wht.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/chain.cuh"
@@ -7511,6 +7512,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_backend_cuda_phase_arena_buffer_type(
                 static_cast<ggml_backend_cuda_phase_arena_t>(arena));
         };
+    }
+    if (strcmp(name, "ggml_backend_cuda_turbo_innerq_scale_inv") == 0) {
+        return (void *) turbo_innerq_get_scale_inv;
     }
     if (strcmp(name, "ggml_backend_cuda_graph_reset") == 0) {
         return (void *) ggml_backend_cuda_graph_reset;
