@@ -22,10 +22,14 @@
  * arithmetic directly (a causal depthwise conv1d over the token stream) and compares:
  *
  *   restore : the conv window after restoring the group captured k tokens ago
- *   replay  : the conv window after replaying the k pending tokens through the conv
+ *   replay  : the conv window upstream reads from the shifted columns rep_cols, which is the
+ *             window after the kept tokens
  *
  * The conv state is the last n_conv-1 inputs of the token stream, so the two must agree
  * exactly if the mechanisms are equivalent. The measured result: max_abs = 0.000e+00.
+ *
+ * The replay of the rejected tokens is the negative control: it has to move the window, or the
+ * comparison above would pass with any token values.
  */
 
 #include "ggml.h"
@@ -88,7 +92,7 @@ static void conv_push(
     }
 }
 
-static uint32_t g_rng = 12345;
+static uint64_t g_rng = 12345;
 static float rnd(float lo, float hi) {
     g_rng = g_rng * 6364136223846793005ULL + 1442695040888963407ULL;
     float u = (float) ((g_rng >> 33) & 0xffffff) / (float) 0x1000000;
@@ -146,11 +150,10 @@ int main() {
 
     // ---- upstream's mechanism: the [window | pending] history, replay the pending tokens ----
     // the history holds the window (n_hist entries) followed by the pending tokens.
-    // a rollback of k tokens means the last k tokens are pending; the conv window is the
-    // history shifted past the kept pending tokens, then the new tokens are appended.
-    // replaying the k pending tokens through the conv reproduces the state as of
-    // (end - k) tokens.
-    std::vector<float> upstream_replayed_state;
+    // a rollback of k tokens means the last k tokens are pending; the conv window is read from
+    // the shifted columns rep_cols, and the pending tokens are replayed through the conv.
+    std::vector<float> upstream_window;         // the conv window after the kept tokens
+    std::vector<float> upstream_replayed_state;  // the conv state after replaying the rejected tokens
     {
         // the history before the rollback: the window + the pending tokens
         std::vector<std::vector<float>> hist_after(n_tok);
@@ -166,11 +169,12 @@ int main() {
         const int64_t k = 2;  // the rollback depth to compare
         const int64_t pend_begin = n_tok - k;
 
-        // the window: the state before the pending tokens
-        std::vector<float> window = pend_begin > 0 ? hist_after[pend_begin - 1] : s0;
+        // the window: the state before the pending tokens. this is what rep_cols selects: the
+        // conv window after the kept tokens.
+        upstream_window = pend_begin > 0 ? hist_after[pend_begin - 1] : s0;
 
         // replay the pending tokens through the conv
-        std::vector<float> st2 = window;
+        std::vector<float> st2 = upstream_window;
         for (int64_t t = pend_begin; t < n_tok; ++t) {
             conv_push(st2, xs[t], channels, d_conv);
         }
@@ -178,17 +182,18 @@ int main() {
     }
 
     // ---- compare ----
-    // the fork's restore of group k gives the state as of (end - k) tokens
+    // the fork's restore of group k gives the conv window after the kept tokens, which is what
+    // upstream's rep_cols selects after the same rollback
     const int64_t k = 2;
     const std::vector<float> & fork_restored = groups[k];
 
     double max_diff = 0.0;
     for (size_t i = 0; i < fork_restored.size(); ++i) {
-        max_diff = std::max(max_diff, (double) fabsf(fork_restored[i] - upstream_replayed_state[i]));
+        max_diff = std::max(max_diff, (double) fabsf(fork_restored[i] - upstream_window[i]));
     }
 
-    printf("  fork restore of group %d vs upstream replay of the %d pending tokens: max_abs=%.3e\n",
-           (int) k, (int) k, max_diff);
+    printf("  fork restore of group %d vs the upstream window after the kept tokens: max_abs=%.3e\n",
+           (int) k, max_diff);
 
     // also compare against the ground truth: the state after the first (n_tok - k) tokens
     std::vector<float> truth;
@@ -199,15 +204,18 @@ int main() {
         }
         truth = st;
     }
-    double d_fork = 0.0, d_up = 0.0;
+    double d_fork = 0.0, d_up = 0.0, d_replay = 0.0;
     for (size_t i = 0; i < truth.size(); ++i) {
-        d_fork = std::max(d_fork, (double) fabsf(fork_restored[i] - truth[i]));
-        d_up   = std::max(d_up,   (double) fabsf(upstream_replayed_state[i] - truth[i]));
+        d_fork  = std::max(d_fork,  (double) fabsf(fork_restored[i]        - truth[i]));
+        d_up    = std::max(d_up,    (double) fabsf(upstream_window[i]      - truth[i]));
+        d_replay = std::max(d_replay, (double) fabsf(upstream_replayed_state[i] - upstream_window[i]));
     }
     printf("  fork restore   vs the ground truth: max_abs=%.3e\n", d_fork);
-    printf("  upstream replay vs the ground truth: max_abs=%.3e\n", d_up);
+    printf("  upstream window vs the ground truth: max_abs=%.3e\n", d_up);
+    printf("  upstream replay of the rejected tokens vs the window: max_abs=%.3e\n", d_replay);
 
-    const bool ok = max_diff < 1e-6 && d_fork < 1e-6 && d_up < 1e-6;
+    // the replay has to move the window: otherwise the comparison above is vacuous
+    const bool ok = max_diff < 1e-6 && d_fork < 1e-6 && d_up < 1e-6 && d_replay > 1e-6;
     printf("%s: %s\n", __func__, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
