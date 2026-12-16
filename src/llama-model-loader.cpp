@@ -896,6 +896,14 @@ llama_model_loader::llama_model_loader(
             uint32_t ftype_val = 0;
             if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
                 ftype = (llama_ftype) ftype_val;
+
+                // the file type id 42 is Q8_CR in this fork and F8_E4M3 upstream: an upstream FP8
+                // file carries it and would be reported as Q8_CR. the tensor types tell the two
+                // apart: F8_E4M3 is a different tensor type than Q8_CR in both trees.
+                if (ftype_val == LLAMA_FTYPE_MOSTLY_Q8_CR &&
+                    n_type[GGML_TYPE_F8_E4M3] > 0 && n_type[GGML_TYPE_Q8_CR] == 0) {
+                    ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3;
+                }
             }
         }
 
