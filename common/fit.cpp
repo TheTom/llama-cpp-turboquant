@@ -15,7 +15,6 @@
 #include <cinttypes>
 #include <set>
 #include <string>
-#include <regex>
 #include <vector>
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
@@ -443,7 +442,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        std::vector<llama_moe_tensor_info> * moe_tensors = nullptr) {
+        std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
+        std::vector<bool> * can_cache = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -460,6 +460,29 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         moe_tensors->resize(count);
         const size_t written = llama_model_get_moe_tensor_info(model, moe_tensors->data(), moe_tensors->size());
         GGML_ASSERT(written == count);
+    }
+
+    if (can_cache) {
+        // the llama-layer MoE cache holds a layer only when all of its routed experts are in the
+        // host memory, and it puts the layer on the device the layer is assigned to. the model
+        // knows both: the overrides that moved the experts to the host and the device of each
+        // layer for this placement.
+        size_t n_overrides = 0;
+        if (mparams->tensor_buft_overrides) {
+            while (mparams->tensor_buft_overrides[n_overrides].pattern != nullptr) {
+                n_overrides++;
+            }
+        }
+
+        std::vector<int32_t> device_of_layer;
+        llama_model_get_host_expert_layers(model, mparams->tensor_buft_overrides, n_overrides, device_of_layer);
+
+        can_cache->assign(llama_model_n_devices(model), false);
+        for (const int32_t id : device_of_layer) {
+            if (id >= 0 && (size_t) id < can_cache->size()) {
+                (*can_cache)[id] = true;
+            }
+        }
     }
 
     llama_context * ctx = llama_init_from_model(model, *cparams);
@@ -665,6 +688,7 @@ static void common_params_fit_impl(
     uint32_t hp_nex = 0; // hparams.n_expert
 
     std::vector<llama_moe_tensor_info> moe_tensors; // routed expert weight tensors of the model
+    std::vector<bool> stock_can_cache;             // the devices that hold a layer the llama-layer cache can hold
 
     if (moe_cache) {
         moe_cache->fit_selected = false;
@@ -757,7 +781,7 @@ static void common_params_fit_impl(
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors, &stock_can_cache);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -769,7 +793,7 @@ static void common_params_fit_impl(
         if (n_streams > 1) {
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
-            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors, &stock_can_cache);
         }
     }
     add_extra_memory(dmds_full);
@@ -819,35 +843,6 @@ static void common_params_fit_impl(
         }
     }
 
-    // do the user's own overrides move the routed experts to the host? then the cache can hold them on
-    // every device that has a layer, and the fit has to reserve the cache there
-    const bool user_experts_in_host = [&]() {
-        static const std::vector<std::string> expert_names = {
-            "blk.0.ffn_up_exps.weight",      "blk.0.ffn_down_exps.weight",
-            "blk.0.ffn_gate_exps.weight",    "blk.0.ffn_gate_up_exps.weight",
-            "blk.0.ffn_chexps.weight",       "blk.0.ffn_gate_chexps.weight",
-        };
-
-        for (size_t itbo = 0; itbo < n_user_tbo; itbo++) {
-            const char * pattern = tensor_buft_overrides[itbo].pattern;
-            if (pattern == nullptr || tensor_buft_overrides[itbo].buft != ggml_backend_cpu_buffer_type()) {
-                continue;
-            }
-            try {
-                const std::regex re(pattern);
-                for (const std::string & name : expert_names) {
-                    if (std::regex_search(name, re)) {
-                        return true;
-                    }
-                }
-            } catch (const std::regex_error &) {
-                // an invalid pattern matches nothing
-            }
-        }
-
-        return false;
-    }();
-
     // the llama-layer cache takes a device buffer. the fit has to leave room for it on the devices
     // that will hold it, which depends on the placement: the cache is split among the devices that
     // have a layer with all of its experts in host memory, by the tensor split when it is set and
@@ -878,11 +873,11 @@ static void common_params_fit_impl(
     std::vector<int64_t> projected_free_per_device;
     projected_free_per_device.reserve(nd);
 
-    // the cache reserve of the stock placement: with the user's own overrides the experts can be in
-    // host memory on any device that gets a layer. the fit does not know the layer distribution of
-    // the automatic split, so it reserves the cache on every device the split gives a share to.
+    // the cache reserve of the stock placement: the cache holds the layers whose routed experts are
+    // all in the host memory, on the device the layer is assigned to. the model that was measured
+    // with the stock parameters knows the layers and their devices.
     std::vector<int64_t> stock_cache_reserve(nd, 0);
-    if (llama_cache_size > 0 && user_experts_in_host) {
+    if (llama_cache_size > 0 && !stock_can_cache.empty()) {
         std::vector<float>  split(llama_max_devices(), 0.0f);
         std::vector<int64_t> free(nd, 0);
         for (size_t id = 0; id < llama_max_devices(); id++) {
@@ -894,7 +889,7 @@ static void common_params_fit_impl(
             free[id] = dmds_full[id].free;
         }
         stock_cache_reserve = common_fit_llama_cache_reserve(
-                llama_cache_size, split, free, std::vector<bool>(nd, true));
+                llama_cache_size, split, free, stock_can_cache);
     }
 
     if (nd == 0) {
@@ -1192,6 +1187,9 @@ static void common_params_fit_impl(
         mparams.tensor_buft_overrides = tensor_buft_overrides;
     };
 
+    // the devices that hold a layer the llama-layer cache can hold, for the last measured placement
+    std::vector<bool> measured_can_cache;
+
     // utility function that returns the memory use per device for given numbers of layers per device
     auto get_memory_for_layers = [&](
             const char * func_name,
@@ -1201,7 +1199,7 @@ static void common_params_fit_impl(
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &measured_can_cache);
         add_extra_memory(dmd_nl);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
@@ -1263,26 +1261,12 @@ static void common_params_fit_impl(
     }
 
     // the bytes the llama-layer cache takes on each device for a placement:
-    // the cache holds the experts of the layers that keep all of their experts in host memory, on the
-    // device the layer is assigned to. the further partial layers of a device overflow with
-    // LAYER_FRACTION_MOE, so their experts are in host memory, the first one only when it overflows
-    // with LAYER_FRACTION_MOE as well.
+    // the cache holds the layers that keep all of their routed experts in host memory, on the device
+    // the layer is assigned to. the model that was measured for the placement knows the layers and
+    // their devices, so the reserve follows the placement instead of an estimate.
     auto cache_reserve = [&](const std::vector<ngl_t> & ngl_per_device) {
-        std::vector<bool> can_cache(nd, false);
-        for (size_t id = 0; id < nd; id++) {
-            if (ngl_per_device[id].n_layer == 0) {
-                continue;
-            }
-            if (user_experts_in_host) {
-                // the user's own overrides can put the experts of any layer in host memory
-                can_cache[id] = true;
-                continue;
-            }
-            if (ngl_per_device[id].n_part > 0 &&
-                (ngl_per_device[id].overflow_type == LAYER_FRACTION_MOE || ngl_per_device[id].n_part > 1)) {
-                can_cache[id] = true;
-            }
-        }
+        std::vector<bool> can_cache = measured_can_cache;
+        can_cache.resize(nd, false);
 
         std::vector<float> split(nd, 0.0f);
         for (size_t id = 0; id < nd; id++) {
@@ -1295,10 +1279,11 @@ static void common_params_fit_impl(
     // the cache candidates keep all the routed experts in host memory, so every device that holds a
     // layer can cache them
     auto cache_candidate_reserve = [&](const std::vector<uint32_t> & layers) {
-        std::vector<bool> can_cache(nd, false);
+        std::vector<bool> can_cache = measured_can_cache;
+        can_cache.resize(nd, false);
+
         std::vector<float> split(nd, 0.0f);
         for (size_t id = 0; id < nd; id++) {
-            can_cache[id] = layers[id] > 0;
             split[id]     = (float) layers[id];
         }
 
@@ -1320,7 +1305,7 @@ static void common_params_fit_impl(
         uint32_t candidate_nex = 0;
         candidate_memory = common_get_device_memory_data_impl(
                 paths_model, &candidate, cparams, candidate_devs,
-                candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level);
+                candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level, nullptr, &measured_can_cache);
         add_extra_memory(candidate_memory);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
             LOG_TRC("%s: cache candidate: the device inventory changed\n", __func__);
@@ -1758,7 +1743,7 @@ static void common_params_fit_impl(
                     uint32_t c_ngl = 0, c_nsk = 0, c_nct = 0, c_nex = 0;
                     dmds_t candidate_memory = common_get_device_memory_data_impl(
                             paths_model, &candidate, cparams, candidate_devs,
-                            c_ngl, c_nsk, c_nct, c_nex, log_level);
+                            c_ngl, c_nsk, c_nct, c_nex, log_level, nullptr, &measured_can_cache);
                     add_extra_memory(candidate_memory);
 
                     bool candidate_valid = (candidate_devs == devs && candidate_memory.size() == nd + 1);

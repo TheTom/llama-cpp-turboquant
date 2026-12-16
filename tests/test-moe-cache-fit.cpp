@@ -2,6 +2,8 @@
 
 #include "ggml-backend.h"
 
+#include "../src/llama-ext.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -244,6 +246,54 @@ int main() {
         const auto reserve_none = common_fit_llama_cache_reserve(2048*MiB, split_13_0, free_8192, {false, false});
         expect(reserve_none[0] == 0 && reserve_none[1] == 0,
                 "without a device that can cache experts there is no reserve");
+    }
+
+    {
+        // the cache holds the layers whose routed experts are all in the host memory, on the device
+        // the layer is assigned to. the eligibility follows the overrides of the placement.
+        std::vector<llama_model_tensor_buft_override> overrides = {
+            { "blk\\.1\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+            { nullptr, nullptr },
+        };
+
+        // two layers with the routed experts of a qwen4 block, on two devices
+        std::vector<std::vector<std::string>> expert_names = {
+            { "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight", "blk.0.ffn_gate_exps.weight" },
+            { "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight", "blk.1.ffn_gate_exps.weight" },
+        };
+        const std::vector<int32_t> layer_devices = { 0, 1 };
+
+        // the override covers the second layer only: the first one stays on the device
+        const auto hosts = llama_model_host_expert_layers(expert_names, layer_devices, overrides.data(), 1);
+        expect(hosts.size() == 2, "one entry per layer");
+        expect(hosts[0] == -1, "a layer without host experts is not cacheable");
+        expect(hosts[1] == 1, "the layer with host experts is cacheable, on its own device");
+
+        // the cache goes to the device of the cacheable layer alone, so it takes the whole buffer
+        const std::vector<bool> can_cache = { hosts[0] == 0, hosts[1] == 1 };
+        const std::vector<float>  split     = { 0.0f, 0.0f };
+        const std::vector<int64_t> free     = { 12800*(int64_t)MiB, 12800*(int64_t)MiB };
+        const auto reserve = common_fit_llama_cache_reserve(2048*MiB, split, free, can_cache);
+        expect(reserve[0] == 0, "the device without a cacheable layer takes no cache");
+        expect(reserve[1] == 2048*(int64_t)MiB, "the device with the cacheable layer takes the whole cache");
+
+        // an override for another block is not missed: the fit used to look at the first block only
+        std::vector<llama_model_tensor_buft_override> other_overrides = {
+            { "blk\\.2\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+            { nullptr, nullptr },
+        };
+        const auto hosts_other = llama_model_host_expert_layers(expert_names, layer_devices, other_overrides.data(), 1);
+        expect(hosts_other[0] == -1 && hosts_other[1] == -1,
+                "an override for another block does not make a layer cacheable");
+
+        // a layer with only some of its routed experts in the host is not cacheable
+        std::vector<llama_model_tensor_buft_override> partial_overrides = {
+            { "blk\\.0\\.ffn_up_exps", ggml_backend_cpu_buffer_type() },
+            { nullptr, nullptr },
+        };
+        const auto hosts_partial = llama_model_host_expert_layers(expert_names, layer_devices, partial_overrides.data(), 1);
+        expect(hosts_partial[0] == -1, "a layer with only some of its experts in the host is not cacheable");
+        expect(hosts_partial[1] == -1, "the other layer has no host experts either");
     }
 
     if (failures != 0) {

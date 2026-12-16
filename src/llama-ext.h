@@ -132,6 +132,27 @@ LLAMA_API size_t llama_model_get_moe_tensor_info(
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// The layers the llama-layer MoE cache can hold: the layers whose routed expert tensors are all
+// in host memory. The cache puts such a layer on the device the layer is assigned to.
+//
+//   expert_names:   the names of the routed expert weight tensors, grouped by layer
+//   layer_devices:  the device of each layer
+//   overrides:      the tensor buffer overrides
+//
+// Returns the device of each layer, -1 for the layers the cache cannot hold.
+LLAMA_API std::vector<int32_t> llama_model_host_expert_layers(
+        const std::vector<std::vector<std::string>> & expert_names,
+        const std::vector<int32_t> & layer_devices,
+        const llama_model_tensor_buft_override * overrides,
+        size_t n_overrides);
+
+// The same, for a model: the routed expert tensors and the devices of its layers.
+LLAMA_API void llama_model_get_host_expert_layers(
+        const struct llama_model * model,
+        const llama_model_tensor_buft_override * overrides,
+        size_t n_overrides,
+        std::vector<int32_t> & device_of_layer);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);

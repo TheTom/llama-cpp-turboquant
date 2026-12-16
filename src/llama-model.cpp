@@ -4348,6 +4348,96 @@ int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
 }
 
+std::vector<int32_t> llama_model_host_expert_layers(
+        const std::vector<std::vector<std::string>> & expert_names,
+        const std::vector<int32_t> & layer_devices,
+        const llama_model_tensor_buft_override * overrides,
+        size_t n_overrides) {
+    std::vector<int32_t> device_of_layer(layer_devices);
+
+    // a CPU override moves a tensor to the host memory
+    auto is_host = [&](const std::string & name) {
+        for (size_t itbo = 0; itbo < n_overrides; itbo++) {
+            if (overrides[itbo].pattern == nullptr || overrides[itbo].buft != ggml_backend_cpu_buffer_type()) {
+                continue;
+            }
+            try {
+                const std::regex re(overrides[itbo].pattern);
+                if (std::regex_search(name, re)) {
+                    return true;
+                }
+            } catch (const std::regex_error &) {
+                // an invalid pattern matches nothing
+            }
+        }
+        return false;
+    };
+
+    for (size_t il = 0; il < expert_names.size() && il < device_of_layer.size(); il++) {
+        if (expert_names[il].empty()) {
+            device_of_layer[il] = -1;
+            continue;
+        }
+
+        // the cache holds a layer only when all of its routed experts are in the host
+        bool all_host = true;
+        for (const std::string & name : expert_names[il]) {
+            if (!is_host(name)) {
+                all_host = false;
+                break;
+            }
+        }
+
+        device_of_layer[il] = all_host ? device_of_layer[il] : -1;
+    }
+
+    return device_of_layer;
+}
+
+void llama_model_get_host_expert_layers(
+        const struct llama_model * model,
+        const llama_model_tensor_buft_override * overrides,
+        size_t n_overrides,
+        std::vector<int32_t> & device_of_layer) {
+    const size_t n_layer = model->hparams.n_layer_all;
+
+    // the routed expert tensors of each layer, by the name the loader matches the overrides with
+    std::vector<std::vector<std::string>> layer_experts(n_layer);
+    for (const auto & entry : model->tensors_by_name) {
+        const std::string & name = entry.first;
+
+        static const std::string suffix = "_exps.weight";
+        if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        if (name.compare(0, 4, "blk.") != 0) {
+            continue;
+        }
+
+        char * end = nullptr;
+        const long layer = strtol(name.c_str() + 4, &end, 10);
+        if (end == name.c_str() + 4 || layer < 0 || (size_t) layer >= n_layer) {
+            continue;
+        }
+
+        layer_experts[layer].push_back(entry.first);
+    }
+
+    // the device of each layer, for this placement
+    std::vector<int32_t> layer_devices(n_layer, -1);
+    for (size_t il = 0; il < n_layer; il++) {
+        const ggml_backend_dev_t dev = model->dev_layer(il);
+        for (size_t jd = 0; jd < model->devices.size(); jd++) {
+            if (model->devices[jd].dev == dev) {
+                layer_devices[il] = (int32_t) jd;
+                break;
+            }
+        }
+    }
+
+    device_of_layer = llama_model_host_expert_layers(layer_experts, layer_devices, overrides, n_overrides);
+}
+
 ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {
     if (i < 0 || i >= (int)model->devices.size()) {
         return nullptr;
