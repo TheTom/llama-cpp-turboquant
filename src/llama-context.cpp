@@ -1409,6 +1409,12 @@ void llama_context::sched_reserve() {
 
         // the compute buffer of the arena backend must live inside the arena
         backend_buft[backend_index] = kv_stream_phase_arena.buffer_type;
+
+        // the scheduler holds the compute lease of the arena backend. it has to be released before
+        // the phase is activated, or kv_stream_switch_phase() returns early: the arena is not in
+        // the requested phase yet, but arena.decode already says so.
+        sched.reset();
+
         if (!kv_stream_switch_phase(false, 0)) {
             throw std::runtime_error("failed to activate shared CUDA arena prefill phase");
         }
