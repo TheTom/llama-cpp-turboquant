@@ -1277,7 +1277,7 @@ static void common_params_fit_impl(
     };
 
     // the cache candidates keep all the routed experts in host memory, so every device that holds a
-    // layer can cache them
+    // layer can cache them. the measured placement says which devices those are.
     auto cache_candidate_reserve = [&](const std::vector<uint32_t> & layers) {
         std::vector<bool> can_cache = measured_can_cache;
         can_cache.resize(nd, false);
