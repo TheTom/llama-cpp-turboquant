@@ -77,6 +77,21 @@ The cache only sees experts assigned to host memory. Cache-aware fit uses a no-a
 
 The cache considers only backends selected for the scheduler. It does not discover or use an unselected device.
 
+### The other MoE cache
+
+Upstream's llama-layer MoE cache (`--moe-cache-mib N`, `--moe-cache-cpu-share F`) is a different
+implementation at a different layer: it copies the experts into a device buffer and serves the
+matmuls from there, while this cache keeps the experts in host memory and dispatches the cache
+hits to the GPU from the CPU backend. The two are mutually exclusive:
+
+- `--moe-cache-mib N` (N > 0) enables the llama-layer cache and turns this one off.
+- `--moe-cache MODE` enables this one and turns the llama-layer cache off.
+- Asking for both explicitly is a parse-time error.
+
+The llama-layer cache wins by default, because `--moe-cache-mib` defaults to 0 (disabled) and
+this cache defaults to `auto`. The auto-fit does not plan for this cache while the llama-layer
+cache is enabled.
+
 ## Eligibility and allocation
 
 With default settings, a node must satisfy all of these conditions:

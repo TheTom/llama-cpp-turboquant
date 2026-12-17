@@ -44,9 +44,10 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
     constexpr bool V_is_K_view = false;
 
     // must match the swizzled tile stride flash_attn_ext_turbo{2,3,4}_load_tile write through
-    // (fattn-mma-f16.cuh's turbo_store_h2 / bytes_rc), same helper as fattn-mma-f16.cuh:2287.
-    const int stride_tile_K = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_K2, cc);
-    const int stride_tile_V = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_V2, cc);
+    // (fattn-mma-f16.cuh's turbo_store_h2), same helper as the f16 kernel.
+    const bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc);
+    const int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
+    const int stride_tile_V = swz ? nbatch_V2 : nbatch_V2 + 4;
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K, stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
     const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
@@ -93,7 +94,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 
     // need_f16_K = need_f16_V = false: launch_fattn does NOT convert turbo bytes to f16;
     // the kernel receives raw quantized KV + the true byte pitch. stream_k = true.
-    launch_fattn<DV, ncols1, ncols2>
+    // T_K_stride/T_V_stride = char: the turbo KV rows are a RAW BYTE pitch, not an element pitch
+    launch_fattn<DV, ncols1, ncols2, char, char>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
 }

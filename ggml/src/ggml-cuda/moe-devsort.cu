@@ -75,3 +75,33 @@ void ggml_cuda_moe_build_sorted_ids(
 
     CUDA_CHECK(cudaGetLastError());
 }
+
+// One thread per (token, used) slot: a skipped slot (id -1) has no expert to sort into,
+// so it takes the zero row that follows the sorted rows.
+static __global__ void k_moe_mark_skipped(const char * __restrict__ ids, int n_slots, int n_used,
+                                          size_t nb0, size_t nb1, int32_t ne_sorted,
+                                          int32_t * __restrict__ from_sorted) {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= n_slots) return;
+    const int i12 = slot / n_used;
+    const int iex = slot % n_used;
+    const int e = *(const int32_t *)(ids + (size_t)i12 * nb1 + (size_t)iex * nb0);
+    if (e < 0) {
+        from_sorted[slot] = ne_sorted;
+    }
+}
+
+void ggml_cuda_moe_mark_skipped_ids(
+        const void * ids, int ne12, int n_expert_used,
+        size_t ids_nb0, size_t ids_nb1,
+        int32_t * ids_from_sorted, int ne_sorted,
+        cudaStream_t stream) {
+    const int n_slots = ne12 * n_expert_used;
+    const int TPB = 256;
+    const dim3 g_slots((n_slots + TPB - 1) / TPB);
+
+    k_moe_mark_skipped<<<g_slots, TPB, 0, stream>>>(
+        (const char *)ids, n_slots, n_expert_used, ids_nb0, ids_nb1, ne_sorted, ids_from_sorted);
+
+    CUDA_CHECK(cudaGetLastError());
+}
