@@ -232,6 +232,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+# BEAM has a 64-wide head and GQA ratio 2, so turbo3 exercises padded K/V and the graph unpad.
+llama_test(test-llama-archs
+    NAME test-llama-archs-turbo-head64
+    LABEL "main behavior backend"
+    ARGS -a "^beam$" -s 1 --cache-type-k turbo3 --cache-type-v turbo3
+)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
