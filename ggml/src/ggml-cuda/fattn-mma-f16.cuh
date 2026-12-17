@@ -2427,7 +2427,7 @@ static __global__ void flash_attn_ext_f16(
     float2     * GGML_CUDA_RESTRICT dst_meta       = dst_meta_ptr;
 
     // Skip unused kernel variants for faster compilation:
-    if (use_logit_softcap && !(DKQ == 128 || DKQ == 256 || DKQ == 512)) {
+    if (use_logit_softcap && !ggml_cuda_fattn_softcap_has_code(DKQ)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -2455,7 +2455,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 128) {
+    if (!ggml_cuda_fattn_amd_wmma_has_code(DKQ, ncols1, ncols2)) {
         NO_DEVICE_CODE;
         return;
     }

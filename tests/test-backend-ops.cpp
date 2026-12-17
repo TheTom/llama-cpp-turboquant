@@ -10821,6 +10821,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // #251: shapes the CUDA/HIP selector must not send to a kernel with no code. A logit softcap has kernel instances only
+    // at D = 128/256/512, so D=64 + softcap must be declined by supports_op at every batch size (MMA/WMMA at 9 queries,
+    // TILE at 8 and at decode with GQA, VEC at decode without). Controls: D=128 at 8/9 queries with GQA 9:1 (TILE/WMMA
+    // switch) and D=64 without softcap stay supported.
+    for (int64_t nh : {1, 4}) {
+        for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_DEFAULT}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {9, 1}, 512, 8, true, false, 0.0f,  0.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {9, 1}, 512, 9, true, false, 0.0f,  0.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, nh, {9, 1}, 512, 9, true, false, 0.0f, 10.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, nh, {9, 1}, 512, 8, true, false, 0.0f, 10.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, nh, {9, 1}, 512, 9, true, false, 0.0f,  0.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, nh, {9, 1}, 512, 1, true, false, 0.0f, 10.0f, prec));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, nh, {1, 1}, 512, 1, true, false, 0.0f, 10.0f, prec));
+        }
+    }
+    // #251: the AMD WMMA instance limits (ncols1*ncols2 >= 16, ncols2 > 1, DKQ <= 128) at the GQA ratios that give
+    // ncols2 = 2/4/8, across the 8/9 and 16/17-query edges of the TILE/WMMA switch
+    for (int hs : {64, 128}) {
+        for (int nr2 : {2, 3, 5, 9}) {
+            for (int nb : {8, 9, 16, 17}) {
+                if (nr2 == 9 && (nb == 9 || (hs == 128 && nb == 8))) {
+                    continue; // already in the #251 block above
+                }
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, 512, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32));
+            }
+        }
+    }
+
     // mixed turbo6_0 / turbo5_0 KV pairs, including the pairs that take the fused GQA-packed MMA path
     for (int kv : { 512, 1024, }) {
         for (int nb : { 1, 2, 4, }) {
