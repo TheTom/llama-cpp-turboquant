@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -64,7 +65,73 @@ int main() {
             }
         }
 
+        {
+            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+            init_model(*model, 1);
+            model->hparams.n_embd_head_k_full = 64;
+            model->hparams.n_embd_head_v_full = 64;
+
+            auto params = llama_context_default_params();
+            params.type_k = GGML_TYPE_TURBO3_0;
+            params.type_v = GGML_TYPE_TURBO3_0;
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+            errors.clear();
+            llama_context * ctx = llama_init_from_model(model.get(), params);
+            if (ctx) {
+                llama_free(ctx);
+            }
+            GGML_ASSERT(errors.find("does not divide") == std::string::npos);
+        }
+
         llama_log_set(nullptr, nullptr);
+    }
+
+    // Lightning indexer graphs multiply a whole head by the Hadamard matrix.
+    // Disabling optional KV rotation must leave this matrix at full width.
+    constexpr uint32_t kv_size = 256;
+    const char * old_nrot = getenv("LLAMA_ATTN_ROT_K_NROT");
+    const bool had_nrot = old_nrot != nullptr;
+    const std::string saved_nrot = had_nrot ? old_nrot : "";
+    const char * old_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
+    const bool had_disable = old_disable != nullptr;
+    const std::string saved_disable = had_disable ? old_disable : "";
+    setenv("LLAMA_ATTN_ROT_K_NROT", "64", 1);
+    setenv("LLAMA_ATTN_ROT_DISABLE", "1", 1);
+
+    for (llm_arch arch : { LLM_ARCH_GLM_DSA, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
+                           LLM_ARCH_DOTS3NOTE, LLM_ARCH_MISTRAL_LARGE4 }) {
+        std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.indexer_head_size = 128;
+        model->hparams.n_embd_head_k_full = 128;
+
+        for (bool enabled : { true, false }) {
+            model->attn_rot = enabled;
+            llama_kv_cache lid(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr,
+                    "", arch != LLM_ARCH_DEEPSEEK4);
+            const auto * rot = lid.get_k_rot().at(0);
+            GGML_ASSERT(rot && rot->ne[0] == 128 && rot->ne[1] == 128);
+        }
+
+        // The same model's main cache still respects the optional rotation setting.
+        model->attn_rot = false;
+        model->hparams.n_embd_head_k_full = 256;
+        llama_kv_cache main_cache(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(main_cache.get_k_rot().at(0) == nullptr);
+    }
+
+    if (had_nrot) {
+        setenv("LLAMA_ATTN_ROT_K_NROT", saved_nrot.c_str(), 1);
+    } else {
+        unsetenv("LLAMA_ATTN_ROT_K_NROT");
+    }
+    if (had_disable) {
+        setenv("LLAMA_ATTN_ROT_DISABLE", saved_disable.c_str(), 1);
+    } else {
+        unsetenv("LLAMA_ATTN_ROT_DISABLE");
     }
 
     {

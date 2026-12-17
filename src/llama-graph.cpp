@@ -3454,6 +3454,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     return cur;
 }
 
+static ggml_tensor * llama_graph_unpad_v(
+        ggml_context * ctx0,
+        ggml_tensor * cur,
+        int64_t orig_v_head,
+        int64_t padded_v_head) {
+    if (padded_v_head == orig_v_head) {
+        return cur;
+    }
+
+    GGML_ASSERT(cur->ne[0] % padded_v_head == 0);
+    const int64_t n_head_v = cur->ne[0] / padded_v_head;
+    const int64_t n_tokens = cur->ne[1];
+
+    cur = ggml_reshape_3d(ctx0, cur, padded_v_head, n_head_v, n_tokens);
+    cur = ggml_view_3d(ctx0, cur, orig_v_head, n_head_v, n_tokens,
+            cur->nb[1], cur->nb[2], 0);
+    cur = ggml_cont(ctx0, cur);
+    return ggml_reshape_2d(ctx0, cur, orig_v_head * n_head_v, n_tokens);
+}
+
 llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
     auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
 
@@ -3523,33 +3543,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
-    // TurboQuant: if V was padded, the output has padded dimensions.
-    // Extract original V head_dim after inverse WHT (applied inside build_attn_mha).
-    // NOTE: gate on v->type (not k->type) for asymmetric configs where K=q8_0 but V=turbo
+    // TurboQuant: extract the original V head_dim after the inverse WHT.
     if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
-        const int64_t orig_v_head = hparams.n_embd_head_v(il);
-        // cur is 2D: (n_embd_head * n_head, n_tokens) after build_attn_mha
-        const int64_t padded_v_head = v->ne[0];
-        if (padded_v_head != orig_v_head) {
-            // Reshape to 4D, extract original head_dim, reshape back to 2D
-            // Fix #78 (bingh0): cur shape post-MHA is (n_embd_head * n_head, n_tokens),
-            // not (n_embd_head * n_head_kv, n_tokens). The output carries one
-            // row per Q head, so derive the head count from the tensor itself:
-            // hparams.n_head(il) is correct but is a second source of truth
-            // that has to agree with cur - ne[0]/padded_v_head cannot disagree,
-            // and the assert turns a silent nelements mismatch (observed live:
-            // gpt-oss 64->128 V pad, 64q/8kv, abort in ggml_reshape_3d during
-            // graph reserve) into a loud failure at the exact site.
-            GGML_ASSERT(cur->ne[0] % padded_v_head == 0);
-            const int64_t n_head_v = cur->ne[0] / padded_v_head;
-            const int64_t n_tokens_cur = cur->ne[1];
-            cur = ggml_reshape_3d(ctx0, cur, padded_v_head, n_head_v, n_tokens_cur);
-            // ggml_view_3d to extract first orig_v_head elements per head
-            cur = ggml_view_3d(ctx0, cur, orig_v_head, n_head_v, n_tokens_cur,
-                               cur->nb[1], cur->nb[2], 0);
-            cur = ggml_cont(ctx0, cur);
-            cur = ggml_reshape_2d(ctx0, cur, orig_v_head * n_head_v, n_tokens_cur);
-        }
+        cur = llama_graph_unpad_v(ctx0, cur, hparams.n_embd_head_v(il), v->ne[0]);
     }
 
 
@@ -3681,6 +3677,10 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
+
+    if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
+        cur = llama_graph_unpad_v(ctx0, cur, hparams.n_embd_head_v(il), v->ne[0]);
+    }
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -3972,6 +3972,10 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
+
+    if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
+        cur = llama_graph_unpad_v(ctx0, cur, hparams.n_embd_head_v(il), v->ne[0]);
+    }
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
