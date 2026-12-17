@@ -2773,9 +2773,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 }
 
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
-static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
-
+static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -2830,6 +2828,8 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
         op->src[0]->type == GGML_TYPE_F16 ||
         op->src[0]->type == GGML_TYPE_BF16 ||
         op->src[0]->type == GGML_TYPE_Q8_0 ||
+        op->src[0]->type == GGML_TYPE_TQ3_1S ||
+        op->src[0]->type == GGML_TYPE_TQ4_1S ||
         op->src[0]->type == GGML_TYPE_F8_E4M3) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
     } else {
@@ -2927,6 +2927,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         src0_base.nb[0] = ggml_type_size(src0_base.type);
 
         src1_rot = *op->src[1];
+        src1_rot.view_src = nullptr;
         src1_rot.buffer = op->buffer;
         src1_rot.data = (char *) op->data + ggml_nbytes(op);
 
@@ -2942,7 +2943,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    // The MMA path reads the original graph node, not the rotated ConvRot inputs.
+    if (!is_cr && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
@@ -3081,7 +3083,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         static const bool tq_no_rotate = getenv("TQ_NO_ROTATE") != nullptr;
 
         // TQ weight optimization: pre-rotate activations, use no-RHT dequant, then un-rotate
-        if (is_tq_weight && ne00 % 32 == 0 && !tq_no_rotate) {
+        if (is_tq_weight && ne00 % 32 == 0 && !tq_no_rotate &&
+                op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])) {
             // Step 1: Forward-rotate src1 in-place
             const int64_t n_act = (int64_t)ne10 * ne11 * ne12 * ne13;
             int64_t n_act_val = n_act;
@@ -3174,55 +3177,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
-
-        const int nr0 = pipeline.nr0;
-        const int nr1 = pipeline.nr1;
-        const int nsg = pipeline.nsg;
-
-        const size_t smem = pipeline.smem;
-
-        ggml_metal_kargs_mul_mv args = {
-            /*.ne00 =*/ ne00,
-            /*.ne01 =*/ ne01,
-            /*.ne02 =*/ ne02,
-            /*.nb00 =*/ nb00,
-            /*.nb01 =*/ nb01,
-            /*.nb02 =*/ nb02,
-            /*.nb03 =*/ nb03,
-            /*.ne10 =*/ ne10,
-            /*.ne11 =*/ ne11,
-            /*.ne12 =*/ ne12,
-            /*.nb10 =*/ nb10,
-            /*.nb11 =*/ nb11,
-            /*.nb12 =*/ nb12,
-            /*.nb13 =*/ nb13,
-            /*.ne0  =*/ ne0,
-            /*.ne1  =*/ ne1,
-            /*.nr0  =*/ nr0,
-            /*.r2   =*/ r2,
-            /*.r3   =*/ r3,
-        };
-
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
-
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-
-        if (op->src[0]->type == GGML_TYPE_F32 ||
-            op->src[0]->type == GGML_TYPE_F16 ||
-            op->src[0]->type == GGML_TYPE_BF16 ||
-            op->src[0]->type == GGML_TYPE_Q8_0 ||
-            op->src[0]->type == GGML_TYPE_TQ3_1S ||
-            op->src[0]->type == GGML_TYPE_TQ4_1S) {
-            ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
-        } else {
-            ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
-        }
-        return ggml_metal_op_mul_mat_mv(ctx, idx);
+        return ggml_metal_op_mul_mat_mv(ctx, op);
     }
 
     return 1;
@@ -3392,7 +3347,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
         {
             // TQ weight MoE: pre-rotate activations for rotated dispatch
-            if (is_tq_weight && ne00 % 32 == 0) {
+            if (is_tq_weight && ne00 % 32 == 0 &&
+                    op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])) {
                 const int64_t n_act = (int64_t)ne10 * ne11 * ne12 * ne13;
                 int64_t n_act_val = n_act;
 
@@ -3437,7 +3393,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-                ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
+                const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+                ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
 
                 ggml_metal_op_concurrency_reset(ctx);
 
@@ -3666,36 +3623,6 @@ static bool ggml_metal_op_flash_attn_ext_use_turbo_flash(const ggml_tensor * op)
     return false;
 }
 
-// dequantize the quantized KV cache to F16 before running the F16 flash attention kernels
-static bool ggml_metal_op_flash_attn_ext_use_kv_f16(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
-
-    // the F16 pass has one kernel per K/V type, so it needs matching K and V types
-    if (op->src[1]->type != op->src[2]->type) {
-        return false;
-    }
-
-    // depending on compute/bandwidth ratio, dequant to f16 kv is not always beneficial
-    // ref: https://github.com/ggml-org/llama.cpp/pull/27390#issuecomment-5355152767
-    // TODO: tune per device
-    // large heads need the upfront dequant to fit the non-vec threadgroup memory
-    if (op->src[0]->ne[1] < 32 &&
-        (op->src[0]->ne[0] < 512 || ggml_metal_op_flash_attn_ext_use_vec(op))) {
-        return false;
-    }
-
-    switch (op->src[1]->type) {
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q8_0:
-            return true;
-        default:
-            return false;
-    }
-}
-
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
 
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
@@ -3832,6 +3759,11 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_type type = op->src[1]->type;
+
+    // the F16 pass has one kernel per K/V type, so it needs matching K and V types
+    if (op->src[1]->type != op->src[2]->type) {
+        return type;
+    }
 
     if (!ggml_is_quantized(type)) {
         return type;

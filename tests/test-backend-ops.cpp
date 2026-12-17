@@ -17028,6 +17028,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Prefill-shaped mixed q8_0/turbo pairs must use their native kernels.
+    // The F16 dequant pass is symmetric-type-only and cannot reinterpret turbo V as q8_0.
+    for (int hs : { 128, 256 }) {
+        for (ggml_type type_turbo : { GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {1, 1}, 257, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_turbo));
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {1, 1}, 257, 32, true, false, 0, 0, GGML_PREC_F32, type_turbo, GGML_TYPE_Q8_0));
+        }
+    }
+
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));

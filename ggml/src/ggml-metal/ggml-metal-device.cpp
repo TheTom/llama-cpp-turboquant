@@ -1003,6 +1003,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
+    // TQ weights only have simdgroup kernels, including the unrotated fallback.
+    const bool is_tq = tsrc0 == GGML_TYPE_TQ3_1S || tsrc0 == GGML_TYPE_TQ4_1S;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
@@ -1011,13 +1013,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
 
-    const bool has_tensor = props_dev->has_tensor;
+    const bool has_tensor = props_dev->has_tensor && !is_tq;
 
-    const bool prec_bf16 = props_dev->has_bfloat &&
+    const bool prec_bf16 = !is_tq && props_dev->has_bfloat &&
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    const bool prec_f32 = !is_tq && ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
     const bool bc_out = has_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
@@ -1484,18 +1486,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
+    // TQ weights only have simdgroup kernels, including the unrotated fallback.
+    const bool is_tq = tsrc0 == GGML_TYPE_TQ3_1S || tsrc0 == GGML_TYPE_TQ4_1S;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
 
-    const bool prec_bf16 = props_dev->has_bfloat &&
+    const bool prec_bf16 = !is_tq && props_dev->has_bfloat &&
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         tsrc0 != GGML_TYPE_BF16 && tsrc0 != GGML_TYPE_MXFP4 && tsrc0 != GGML_TYPE_NVFP4 && tsrc0 != GGML_TYPE_F8_E4M3;
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    const bool prec_f32 = !is_tq && ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
-    const bool use_tensor = props_dev->has_tensor && !prec_f32;
+    const bool use_tensor = props_dev->has_tensor && !prec_f32 && !is_tq;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
@@ -2169,7 +2173,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
 
     // Symmetric K/V uses the type name only, the same as the other kernels.
     // Asymmetric K/V needs both type names to select the right instantiation.
-    if (use_kv_f16 || op->src[1]->type == op->src[2]->type) {
+    if (op->src[1]->type == op->src[2]->type || kv_type != op->src[1]->type) {
         snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
                 "flash_attn_ext",
                 type,
