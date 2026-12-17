@@ -2007,6 +2007,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                                          op->src[2]->type == GGML_TYPE_TURBO3_0 ||
                                          op->src[2]->type == GGML_TYPE_TURBO4_0);
                 if (k_is_turbo || v_is_turbo) {
+                    // Turbo kernels cannot gather K/V row lists.
+                    if (op->src[5] != NULL) {
+                        return false;
+                    }
                     if (!ggml_metal_fa_turbo_head_size_supported(op->src[1]->ne[0], op->src[2]->ne[0])) {
                         return false;
                     }
