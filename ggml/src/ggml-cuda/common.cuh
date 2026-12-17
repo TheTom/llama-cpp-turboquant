@@ -528,7 +528,14 @@ struct ggml_cuda_unroll<1> {
 template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_USE_HIP)
-    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+    if constexpr (width == 8) {
+        // fork: upstream #32215 has a broken width-8 DPP reduction on some wave64 ROCm versions.
+#pragma unroll
+        for (int offset = width/2; offset > 0; offset >>= 1) {
+            x += ggml_cuda_shfl_xor(x, offset, width);
+        }
+        return x;
+    } else if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
         if constexpr (width >= 4) {
