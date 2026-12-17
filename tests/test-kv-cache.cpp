@@ -1,6 +1,8 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include "common.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <numeric>
@@ -96,8 +98,8 @@ int main() {
     const char * old_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
     const bool had_disable = old_disable != nullptr;
     const std::string saved_disable = had_disable ? old_disable : "";
-    setenv("LLAMA_ATTN_ROT_K_NROT", "64", 1);
-    setenv("LLAMA_ATTN_ROT_DISABLE", "1", 1);
+    common_set_env("LLAMA_ATTN_ROT_K_NROT", "64");
+    common_set_env("LLAMA_ATTN_ROT_DISABLE", "1");
 
     for (llm_arch arch : { LLM_ARCH_GLM_DSA, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
                            LLM_ARCH_DOTS3NOTE, LLM_ARCH_MISTRAL_LARGE4 }) {
@@ -124,14 +126,14 @@ int main() {
     }
 
     if (had_nrot) {
-        setenv("LLAMA_ATTN_ROT_K_NROT", saved_nrot.c_str(), 1);
+        common_set_env("LLAMA_ATTN_ROT_K_NROT", saved_nrot);
     } else {
-        unsetenv("LLAMA_ATTN_ROT_K_NROT");
+        common_set_env("LLAMA_ATTN_ROT_K_NROT", "");
     }
     if (had_disable) {
-        setenv("LLAMA_ATTN_ROT_DISABLE", saved_disable.c_str(), 1);
+        common_set_env("LLAMA_ATTN_ROT_DISABLE", saved_disable);
     } else {
-        unsetenv("LLAMA_ATTN_ROT_DISABLE");
+        common_set_env("LLAMA_ATTN_ROT_DISABLE", "");
     }
 
     {
