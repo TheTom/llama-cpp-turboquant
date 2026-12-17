@@ -141,7 +141,7 @@ A green run means the cases that ran passed, not that your change was exercised.
 Direction rules for the two living lists: both grow freely. Add an entry as soon as a bug is fixed, so the next reader recognises the regression. Remove an entry only in the PR that closes its gap - the new test that now exercises the missed case, or the change that removed the cause - and name it in the entry.
 
 - **Metal**: turbo kernels need their `[[host_name]]` instantiations; a missing one is a NULL-pipeline deref on the first turbo KV write.
-- **Metal kernel split**: custom FA files must use the post-split six-scalar template and only instantiate quantized head sizes that are multiples of 32. Mixed K/V pairs must bypass the symmetric F16 dequant pass and keep their native type-specific kernel.
+- **Metal kernel split**: custom FA files must use the post-split six-scalar template and only instantiate quantized head sizes that are multiples of 32. Mixed K/V pairs must bypass the symmetric F16 dequant pass and keep their native type-specific kernel. Turbo attention cannot gather K/V row lists, so `supports_op` must reject them.
 - **Metal matmul**: the TQ `MUL_MAT_ID` path must use the compact entry-tile grid, and ConvRot leaf helpers must receive the rewritten node instead of re-reading the raw CR node.
 - **HIP DPP**: upstream #32215's width-8 warp reduction is wrong on some wave64 ROCm versions. `warp_reduce_sum<8>` uses the shuffle fallback in `common.cuh`; keep it when updating the DPP helpers.
 - **Turbo head dimensions**: head sizes that are not multiples of 128 are zero-padded in the cache. The context block-size check must use the padded size, and every non-MLA graph path must remove the padded V rows after the inverse WHT.
