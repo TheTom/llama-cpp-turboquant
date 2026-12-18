@@ -2835,24 +2835,30 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
-// GGML_TQ_MMQ: unset = native TQ MMQ prefill for TQ3_1S only, 0 = off, any other value = on for
-// every TQ type with a config. Read once: it is a libc call per mul_mat node otherwise.
-static int ggml_cuda_tq_mmq_env() {
-    static const int env = [] {
+// GGML_TQ_MMQ: 0 = off, unset or any other value = native TQ MMQ prefill for every TQ type with a
+// config. Read once: it is a libc call per mul_mat node otherwise.
+static bool ggml_cuda_tq_mmq_env() {
+    static const bool env = [] {
         const char * e = getenv("GGML_TQ_MMQ");
-        return e == nullptr ? -1 : strcmp(e, "0") == 0 ? 0 : 1;
+        return e == nullptr || strcmp(e, "0") != 0;
     }();
     return env;
 }
 
 static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
-    const int env = ggml_cuda_tq_mmq_env();
-    if (env == 0 || (env == -1 && src0->type != GGML_TYPE_TQ3_1S)) {
+    if (!ggml_cuda_tq_mmq_env()) {
         return false;
     }
 
     const int id = ggml_cuda_get_device();
     return ggml_cuda_mmq_has_config(src0->type, src0->ne[1], cc, ggml_cuda_info().devices[id].smpbo);
+}
+
+// If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+// But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
+    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
@@ -2981,11 +2987,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    // A padded view in a compute buffer cannot have its padding cleared (see ggml_cuda_bad_padding_clear), so use cuBLAS.
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
@@ -3159,10 +3162,14 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // Pre-rotates the activation once, then runs MMQ_ID with the TQ4_1S int8-centroid load_tiles,
         // avoiding the 2x-slower dequant-to-f16 cuBLAS fallback so native (GGML_TQ_NATIVE) experts
         // keep their ~1.7x-smaller 5bpw footprint without a prefill penalty. See ggml_cuda_tq_mmq_env.
+        // ggml_cuda_mul_mat_q asserts packed ids rows (ids->nb[0] == 4) and refuses to clear the
+        // padding of a padded src0 view in a compute buffer. Those two layouts keep the sorted
+        // per-expert path below, as they did before MMQ was on by default.
         if (is_tq_weight_id && (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S ||
                                 src0->type == GGML_TYPE_TQ3_4S)
                 && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
-                && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
+                && ggml_is_contiguous(src1) && ids->nb[0] == ggml_element_size(ids)
+                && !ggml_cuda_bad_padding_clear(src0) && ggml_cuda_tq_mmq_supported(src0, cc)) {
             if (src0->type == GGML_TYPE_TQ3_1S || src0->type == GGML_TYPE_TQ3_4S) {
                 ggml_cuda_mul_mat_id_tq3_1s_mmq(ctx, src0, src1, ids, dst);
             } else {
