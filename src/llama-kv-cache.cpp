@@ -77,6 +77,10 @@ static ggml_tensor * ggml_mul_mat_aux(
 
 #define INNERQ_MAX_CHANNELS 128
 
+// set in the layer count of a saved stream when its cells are stored with an InnerQ scale; the scale_inv follows.
+// A reader without InnerQ support rejects such a state as a layer count mismatch
+#define LLAMA_STATE_KV_INNERQ_FLAG 0x80000000u
+
 //
 // llama_kv_cache
 //
@@ -2985,10 +2989,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
-    const uint32_t n_layer = layers.size();
+    const uint32_t n_layer = layers.size() | (turbo_innerq_updated ? LLAMA_STATE_KV_INNERQ_FLAG : 0);
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
+    if (turbo_innerq_updated) {
+        io.write(turbo_innerq_active.data(), INNERQ_MAX_CHANNELS * sizeof(float));
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -3256,6 +3263,28 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     io.read(&v_trans, sizeof(v_trans));
     io.read(&n_layer, sizeof(n_layer));
+
+    const bool innerq_saved = n_layer & LLAMA_STATE_KV_INNERQ_FLAG;
+    n_layer &= ~LLAMA_STATE_KV_INNERQ_FLAG;
+    std::vector<float> innerq_scale_inv;
+    if (innerq_saved) {
+        innerq_scale_inv.resize(INNERQ_MAX_CHANNELS);
+        io.read(innerq_scale_inv.data(), INNERQ_MAX_CHANNELS * sizeof(float));
+    }
+    // the saved cells only match a cache that stores with the same InnerQ scale
+    if (innerq_saved != turbo_innerq_updated || (innerq_saved && innerq_scale_inv != turbo_innerq_active)) {
+        size_t n_used = 0;
+        for (const auto & c : v_cells) {
+            n_used += c.get_used();
+        }
+        // state_read_meta has allocated the cells of this state. Without others, take over the saved scale.
+        // Without TURBO_INNERQ new cells would be stored unscaled
+        if (n_used != cell_count || (innerq_saved && !turbo_innerq)) {
+            LLAMA_LOG_ERROR("%s: the state was saved with another InnerQ scale\n", __func__);
+            return false;
+        }
+        set_turbo_innerq(innerq_saved ? innerq_scale_inv.data() : nullptr);
+    }
 
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
@@ -3577,13 +3606,27 @@ void llama_kv_cache::update_turbo_innerq() {
         return;
     }
 
+    set_turbo_innerq(scale_inv);
+    LLAMA_LOG_DEBUG("%s: InnerQ scale_inv tensor updated\n", __func__);
+}
+
+void llama_kv_cache::set_turbo_innerq(const float * scale_inv) {
+    if (scale_inv != nullptr) {
+        turbo_innerq_active.assign(scale_inv, scale_inv + INNERQ_MAX_CHANNELS);
+    } else {
+        turbo_innerq_active.clear();
+    }
+    const std::vector<float> ones(INNERQ_MAX_CHANNELS, 1.0f);
     for (ggml_tensor * t : turbo_innerq_copies) {
         if (t->buffer != nullptr) {
-            ggml_backend_tensor_set(t, scale_inv, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+            ggml_backend_tensor_set(t, scale_inv != nullptr ? scale_inv : ones.data(), 0, INNERQ_MAX_CHANNELS * sizeof(float));
         }
     }
-    turbo_innerq_updated = true;
-    LLAMA_LOG_DEBUG("%s: InnerQ scale_inv tensor updated\n", __func__);
+    turbo_innerq_updated = scale_inv != nullptr;
+}
+
+bool llama_kv_cache_context::has_layer(int32_t il) const {
+    return kv->has_layer(il);
 }
 
 ggml_tensor * llama_kv_cache::get_turbo_innerq_scale_inv(int32_t il) const {
