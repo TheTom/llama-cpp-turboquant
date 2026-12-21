@@ -3243,13 +3243,6 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
-// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
-// GGML_TQ_MMQ: unset = native TQ MMQ prefill for TQ3_1S only, 0 = off, any other value = on for
-// every TQ type with a config. Read once: it is a libc call per mul_mat node otherwise.
-static int ggml_cuda_tq_mmq_env() {
-    static const int env = [] {
-
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,

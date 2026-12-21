@@ -423,8 +423,8 @@ static __global__ void k_dequantize_turbo_f16(const void * __restrict__ vx, half
                 if constexpr (type == GGML_TYPE_TURBO6_0) {
                     // codes 0-31 come from c, 32-63 from c_hi; both shuffles run on every lane
                     const int code = ((qs >> (4*(m + k))) & 0xF) | (((hi >> (2*(m + k))) & 0x3) << 4);
-                    const float lo_v = __shfl_sync(0xFFFFFFFF, c,    code & 31, 32);
-                    const float hi_v = __shfl_sync(0xFFFFFFFF, c_hi, code & 31, 32);
+                    const float lo_v = ggml_cuda_shfl(c,    code & 31, 32);
+                    const float hi_v = ggml_cuda_shfl(c_hi, code & 31, 32);
                     v[k] = (code < 32 ? lo_v : hi_v) * norm;
                 } else {
                     const int idx = type == GGML_TYPE_TURBO3_0 ?
@@ -432,7 +432,7 @@ static __global__ void k_dequantize_turbo_f16(const void * __restrict__ vx, half
                         type == GGML_TYPE_TURBO5_0 ?
                         turbo5_sm_to_code((qs >> (4*(m + k))) & 0xF, (hi >> (m + k)) & 1) :
                         (qs >> (4*(m + k))) & 0xF;
-                    v[k] = __shfl_sync(0xFFFFFFFF, c, idx, 32) * norm;
+                    v[k] = ggml_cuda_shfl(c, idx, 32) * norm;
                 }
             }
             out[m/2] = __floats2half2_rn(v[0], v[1]);
