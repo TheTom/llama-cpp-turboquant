@@ -13,6 +13,18 @@
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
+// Which kernel instances have device code. The guards in flash_attn_ext_f16 (fattn-mma-f16.cuh), flash_attn_tile
+// (fattn-tile.cuh) and flash_attn_ext_vec (fattn-vec.cuh) emit NO_DEVICE_CODE outside these, and ggml_cuda_get_best_fattn_kernel checks the same
+// predicates so supports_op never accepts a shape whose chosen kernel has no code (#251).
+static constexpr __host__ __device__ bool ggml_cuda_fattn_softcap_has_code(const int D) {
+    return D == 128 || D == 256 || D == 512;
+}
+
+// AMD WMMA flash_attn_ext_f16 instances: at least 16 columns, GQA packing (ncols2 > 1), DKQ <= 128.
+static constexpr __host__ __device__ bool ggml_cuda_fattn_amd_wmma_has_code(const int DKQ, const int ncols1, const int ncols2) {
+    return ncols1*ncols2 >= 16 && ncols2 != 1 && DKQ <= 128;
+}
+
 // log(2) = 0.6931, by adding this to the KQ maximum used for the softmax the numerical range representable
 //     by the VKQ accumulators is effectively being shifted up by a factor of 2.
 // This reduces issues with numerical overflow but also causes larger values to be flushed to zero.
