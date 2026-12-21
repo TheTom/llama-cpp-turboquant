@@ -727,7 +727,8 @@ static void innerq_test_register() {
     }
 }
 
-static std::pair<llama_model_ptr, llama_context_ptr> innerq_test_ctx(const llm_arch arch, const size_t seed) {
+static std::pair<llama_model_ptr, llama_context_ptr> innerq_test_ctx(
+        const llm_arch arch, const size_t seed, const ggml_type type_k = GGML_TYPE_TURBO4_0) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, false);
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -740,7 +741,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> innerq_test_ctx(const llm_a
     ctx_params.n_threads       = 4;
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
-    ctx_params.type_k          = GGML_TYPE_TURBO4_0;
+    ctx_params.type_k          = type_k;
     ctx_params.type_v          = GGML_TYPE_TURBO3_0;
 
     size_t tmp = seed;
@@ -822,6 +823,9 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
     }, &ud);
 
     innerq_test_register();
+    // test_backends runs later with the caller's setting
+    const char * env_innerq = getenv("TURBO_INNERQ");
+    const std::string env_innerq_orig = env_innerq ? env_innerq : "";
 #ifdef _WIN32
     _putenv_s("TURBO_INNERQ", "1");
 #else
@@ -859,12 +863,18 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
 
         // a uniform scale changes no quantized value, so it has to cancel
         double diff_uni = 0.0;
+        std::vector<uint8_t> state_uni;
+        std::vector<uint8_t> state_k3; // same scale, K type of another context
+        std::vector<float>   logits_uni;
         innerq_test_scale_inv = scale_half.data();
         {
             auto uni = innerq_test_ctx(arch, seed);
             innerq_test_decode(uni.second.get(), tokens, 0, n_prompt, 0);
-            const std::vector<uint8_t> state_uni  = innerq_test_save(uni.second.get(), 0);
-            const std::vector<float>   logits_uni = innerq_test_decode(uni.second.get(), tokens, n_prompt, n_all, 0);
+            state_uni  = innerq_test_save(uni.second.get(), 0);
+            logits_uni = innerq_test_decode(uni.second.get(), tokens, n_prompt, n_all, 0);
+            auto k3 = innerq_test_ctx(arch, seed, GGML_TYPE_TURBO3_0);
+            innerq_test_decode(k3.second.get(), tokens, 0, n_prompt, 0);
+            state_k3 = innerq_test_save(k3.second.get(), 0);
             check("uniform scale is in use (state bytes added)", state_uni.size() > state_ref.size(), state_uni.size() - (double) state_ref.size());
             diff_uni = innerq_test_max_diff(logits_uni, logits_ref);
         }
@@ -905,6 +915,24 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
         diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
         check("calibrated scale again after a clear", diff <= tol, diff);
 
+        // a state that fails validation after the scale check leaves the scale alone
+        llama_memory_clear(llama_get_memory(lctx), true);
+        ok = !innerq_test_restore(lctx, state_k3, 0);
+        check("state with another scale and K type is rejected", ok, 0.0);
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
+        check("calibrated scale in use after that rejection", diff <= tol, diff);
+
+        // a state with another scale: the empty cache takes it over, and drops it once it is empty again
+        llama_memory_clear(llama_get_memory(lctx), true);
+        ok = innerq_test_restore(lctx, state_uni, 0);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_uni) : -1.0;
+        check("state with another scale into an empty cache", ok && diff <= tol, diff);
+        llama_memory_clear(llama_get_memory(lctx), true);
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
+        check("calibrated scale again after that state", diff <= tol, diff);
+
         // scaled state into an empty cache that has no scale yet
         innerq_test_scale_inv = nullptr;
         llama_memory_clear(llama_get_memory(ref.second.get()), true);
@@ -915,9 +943,13 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
 
     innerq_test_scale_inv = nullptr;
 #ifdef _WIN32
-    _putenv_s("TURBO_INNERQ", "");
+    _putenv_s("TURBO_INNERQ", env_innerq_orig.c_str());
 #else
-    unsetenv("TURBO_INNERQ");
+    if (env_innerq) {
+        setenv("TURBO_INNERQ", env_innerq_orig.c_str(), 1);
+    } else {
+        unsetenv("TURBO_INNERQ");
+    }
 #endif
     llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
     return all_ok ? 0 : 1;

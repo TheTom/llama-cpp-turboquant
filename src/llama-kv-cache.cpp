@@ -3272,7 +3272,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         io.read(innerq_scale_inv.data(), INNERQ_MAX_CHANNELS * sizeof(float));
     }
     // the saved cells only match a cache that stores with the same InnerQ scale
-    if (innerq_saved != turbo_innerq_updated || (innerq_saved && innerq_scale_inv != turbo_innerq_active)) {
+    const bool innerq_differs = innerq_saved != turbo_innerq_updated || (innerq_saved && innerq_scale_inv != turbo_innerq_active);
+    if (innerq_differs) {
         size_t n_used = 0;
         for (const auto & c : v_cells) {
             n_used += c.get_used();
@@ -3283,7 +3284,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             LLAMA_LOG_ERROR("%s: the state was saved with another InnerQ scale\n", __func__);
             return false;
         }
-        set_turbo_innerq(innerq_saved ? innerq_scale_inv.data() : nullptr);
     }
 
     if (n_layer != layers.size()) {
@@ -3444,6 +3444,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    // only now: a rejected state must not change the scale
+    if (innerq_differs) {
+        set_turbo_innerq(innerq_saved ? innerq_scale_inv.data() : nullptr);
+    }
+
     return true;
 }
 
@@ -3583,7 +3588,7 @@ ggml_tensor * llama_kv_cache_context::get_turbo_innerq_scale_inv(int32_t il) con
 }
 
 void llama_kv_cache::update_turbo_innerq() {
-    if (!turbo_innerq || turbo_innerq_updated) {
+    if (!turbo_innerq) {
         return;
     }
     // cells written with another scale would not match the new one
@@ -3602,7 +3607,10 @@ void llama_kv_cache::update_turbo_innerq() {
             scale_inv = get_scale_inv_fn();
         }
     }
-    if (scale_inv == nullptr) {
+    // an empty cache also drops a scale it took over from a restored state
+    const bool same = scale_inv == nullptr ? !turbo_innerq_updated :
+        turbo_innerq_updated && std::equal(turbo_innerq_active.begin(), turbo_innerq_active.end(), scale_inv);
+    if (same) {
         return;
     }
 
