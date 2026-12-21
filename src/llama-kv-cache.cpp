@@ -3502,8 +3502,6 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
 
-                ubatch.pos[i + ubatch.n_tokens]   = ext.y;
-                ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
                 if (hparams.n_pos_per_embd() > 1) {
                     ubatch.pos[i + ubatch.n_tokens]   = ext.y;
                     ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
