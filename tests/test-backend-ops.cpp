@@ -11222,6 +11222,77 @@ struct test_set_rows_turbo4 : public test_case {
 };
 
 // Test SET_ROWS with TURBO6_0 destination (6-bit PolarQuant KV cache), then dequantize and compare.
+// The TurboQuant KV cache types on the vectorized flash attention path. The K
+// and V types can differ (turbo2, turbo3, turbo4 or q8_0), so the Metal
+// kernels are instantiated per K/V type pair.
+struct test_flash_attn_ext_turbo_vec : public test_flash_attn_ext {
+    const int64_t head_dim;
+    const ggml_type type_k;
+    const ggml_type type_v;
+
+    test_flash_attn_ext_turbo_vec(ggml_type type_k, ggml_type type_v, int64_t head_dim)
+        : test_flash_attn_ext(head_dim, head_dim, 1, {1, 1}, 256, 1, false, false, 0.0f, 0.0f,
+                              GGML_PREC_F32, type_k, type_v),
+          head_dim(head_dim), type_k(type_k), type_v(type_v) {
+        GGML_ASSERT(head_dim % ggml_blck_size(type_k) == 0);
+        GGML_ASSERT(head_dim % ggml_blck_size(type_v) == 0);
+    }
+
+    std::string vars() override {
+        return std::string("turbo_vec_") + ggml_type_name(type_k) + "_" + ggml_type_name(type_v) +
+               "_d" + std::to_string(head_dim) + "_kv256";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const float norm_f32 = 1.0f;
+        ggml_fp16_t norm_f16;
+        ggml_fp32_to_fp16_row(&norm_f32, &norm_f16, 1);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            std::vector<uint8_t> data(ggml_nbytes(t), 0);
+            if (t->type == type_k || t->type == type_v) {
+                // the q8_0 side stays zeroed, the turbo blocks carry the indices
+                if (t->type != GGML_TYPE_TURBO2_0 && t->type != GGML_TYPE_TURBO3_0 && t->type != GGML_TYPE_TURBO4_0) {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size());
+                    continue;
+                }
+
+                const int64_t block_size = ggml_blck_size(t->type);
+                const size_t block_bytes = ggml_type_size(t->type);
+                const size_t row_size = ggml_row_size(t->type, head_dim);
+                GGML_ASSERT(row_size == head_dim/block_size*block_bytes);
+
+                // turbo2 and turbo3 store 2-bit indices, turbo4 stores 4-bit indices,
+                // turbo3 keeps the top bit of the index in a separate sign plane
+                size_t n_qs = 0;
+                size_t n_signs = 0;
+                switch (t->type) {
+                    case GGML_TYPE_TURBO2_0: n_qs = block_size/4; break;
+                    case GGML_TYPE_TURBO3_0: n_qs = block_size/4; n_signs = block_size/8; break;
+                    case GGML_TYPE_TURBO4_0: n_qs = block_size/2; break;
+                    default: GGML_ASSERT(false);
+                }
+
+                // the indices vary per element, so a wrong dequant is caught
+                for (int64_t row = 0; row < ggml_nrows(t); ++row) {
+                    uint8_t * row_data = data.data() + row*row_size;
+                    for (int64_t ib = 0; ib < head_dim/block_size; ++ib) {
+                        uint8_t * block = row_data + ib*block_bytes;
+                        memcpy(block, &norm_f16, sizeof(norm_f16));
+                        for (size_t j = 0; j < n_qs; ++j) {
+                            block[sizeof(norm_f16) + j] = (uint8_t) (37*j + 11*ib);
+                        }
+                        for (size_t j = 0; j < n_signs; ++j) {
+                            block[sizeof(norm_f16) + n_qs + j] = (uint8_t) (53*j + 7*ib);
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        }
+    }
+};
+
 // Same graph shape as the turbo4 case: SET_ROWS into a turbo6 tensor, then CPY back to f32.
 struct test_set_rows_turbo6 : public test_case {
     const ggml_type type_idx;
@@ -13775,6 +13846,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext_turbo4_vec(128));
     test_cases.emplace_back(new test_flash_attn_ext_turbo4_vec(256));
+
+    // the TurboQuant KV cache types on the vectorized flash attention path
+    test_cases.emplace_back(new test_flash_attn_ext_turbo_vec(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_turbo_vec(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0, 256));
+    test_cases.emplace_back(new test_flash_attn_ext_turbo_vec(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_turbo_vec(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_turbo_vec(GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0, 128));
 
 
     // unary ops

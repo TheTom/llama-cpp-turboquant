@@ -2291,19 +2291,37 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
+    // the turbo vec kernels are instantiated per K/V type pair, the other types
+    // have one kernel per type
+    const ggml_type type_k = op->src[1]->type;
+    const ggml_type type_v = op->src[2]->type;
 
-    char qne_suffix[16] = {0};
-    if (!(nqpsg == 1 && ne == ggml_metal_tuning::fa_vec_baseline_ne(dk, dv))) {
-        snprintf(qne_suffix, sizeof(qne_suffix), "_q%d_ne%d", nqpsg, ne);
+    const bool turbo_kv = kv_type != GGML_TYPE_F16 &&
+        (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
+         type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0);
+
+    if (turbo_kv) {
+        snprintf(base, 256, "kernel_%s_k%s_v%s_dk%d_dv%d",
+                "flash_attn_ext_vec",
+                ggml_type_name(type_k),
+                ggml_type_name(type_v),
+                dk,
+                dv);
+    } else {
+        const char * type = ggml_type_name(kv_type);
+
+        char qne_suffix[16] = {0};
+        if (!(nqpsg == 1 && ne == ggml_metal_tuning::fa_vec_baseline_ne(dk, dv))) {
+            snprintf(qne_suffix, sizeof(qne_suffix), "_q%d_ne%d", nqpsg, ne);
+        }
+
+        snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d%s",
+                "flash_attn_ext_vec",
+                type,
+                dk,
+                dv,
+                qne_suffix);
     }
-
-    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d%s",
-            "flash_attn_ext_vec",
-            type,
-            dk,
-            dv,
-            qne_suffix);
 
     snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
             base,

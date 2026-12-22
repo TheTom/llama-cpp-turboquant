@@ -3568,6 +3568,47 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// the TurboQuant KV cache types have vec kernels for the 128-aligned head sizes only
+static bool ggml_metal_op_flash_attn_ext_turbo_kv(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const ggml_type type_k = op->src[1]->type;
+    const ggml_type type_v = op->src[2]->type;
+
+    return type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
+           type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0;
+}
+
+static bool ggml_metal_op_flash_attn_ext_turbo_vec_supported(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const ggml_type type_k = op->src[1]->type;
+    const ggml_type type_v = op->src[2]->type;
+
+    const bool k_is_turbo = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0;
+    const bool v_is_turbo = type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0;
+
+    if (!k_is_turbo && !v_is_turbo) {
+        return true;
+    }
+
+    // the other type needs a vec kernel as well
+    if (!k_is_turbo && type_k != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (!v_is_turbo && type_v != GGML_TYPE_Q8_0) {
+        return false;
+    }
+
+    // the turbo cache is zero-padded to a multiple of 128, so only the square
+    // head sizes have a vec kernel
+    const int64_t ne00 = op->src[0]->ne[0]; // query head size, padded to the cache width
+    const int64_t dk = op->src[1]->ne[0];
+    const int64_t dv = op->src[2]->ne[0];
+
+    return ne00 == dk && dk == dv && (dk == 128 || dk == 256 || dk == 512);
+}
+
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -3575,14 +3616,10 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
     // use vec kernel if the batch size is small and if the head size is supported
-    // The TurboQuant KV cache types have no vec kernel: they use the non-vec path.
-    const ggml_type ktype = op->src[1]->type;
-    const ggml_type vtype = op->src[2]->type;
-    const bool is_turbo = (ktype == GGML_TYPE_TURBO2_0 || ktype == GGML_TYPE_TURBO3_0 || ktype == GGML_TYPE_TURBO4_0 ||
-                           vtype == GGML_TYPE_TURBO2_0 || vtype == GGML_TYPE_TURBO3_0 || vtype == GGML_TYPE_TURBO4_0);
-    if (is_turbo) {
+    if (!ggml_metal_op_flash_attn_ext_turbo_vec_supported(op)) {
         return false;
     }
+
     return (ne01 < 20) && (ne00 % 32 == 0);
 }
 
@@ -4750,8 +4787,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     } else {
         // vec kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
-        auto cfg = use_sparse
-                ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
+        // the turbo vec kernels are instantiated for the baseline config only
+        auto cfg = (use_sparse || ggml_metal_op_flash_attn_ext_turbo_kv(op))
+                ? ggml_metal_tuning::fa_vec_baseline_cfg((int) op->src[1]->ne[0], (int) op->src[2]->ne[0])
                 : ggml_metal_tuning::fa_vec_pick(
                           props_dev->gpu_family,
                           (int) op->src[1]->type,
