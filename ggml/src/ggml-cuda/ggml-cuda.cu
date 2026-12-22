@@ -3243,181 +3243,21 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
-static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
-                                          const ggml_tensor * ffn_gate,
-                                          const ggml_tensor * glu,
-                                          const ggml_tensor * ffn_up_bias = nullptr,
-                                          const ggml_tensor * ffn_gate_bias = nullptr,
-                                          const ggml_tensor * ffn_up_scale = nullptr,
-                                          const ggml_tensor * ffn_gate_scale = nullptr) {
-    const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
-    const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
-
-    if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
-        return false;
-    }
-    if (has_scale && (!ffn_up_scale || !ffn_gate_scale)) {
-        return false;
-    }
-
-    const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
-    const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
-
-    GGML_ASSERT(ffn_up && ffn_gate && glu);
-
-    if (!is_mul_mat && !is_mul_mat_id) {
-        return false;
-    }
-
-    const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
-    const ggml_tensor * ffn_up_bias_src   = has_scale ? ffn_up_scale   : ffn_up;
-    const ggml_tensor * ffn_gate_bias_src = has_scale ? ffn_gate_scale : ffn_gate;
-    const ggml_tensor * ffn_up_out        = has_bias ? ffn_up_bias     : ffn_up_bias_src;
-    const ggml_tensor * ffn_gate_out      = has_bias ? ffn_gate_bias   : ffn_gate_bias_src;
-
-    if (glu->src[0] != ffn_gate_out || glu->src[1] != ffn_up_out) {
-        return false;
-    }
-
-    if (has_scale) {
-        if (ffn_up_scale->op != GGML_OP_MUL || ffn_gate_scale->op != GGML_OP_MUL) {
-            return false;
-        }
-        const bool up_has_mm   = ffn_up_scale->src[0] == ffn_up || ffn_up_scale->src[1] == ffn_up;
-        const bool gate_has_mm = ffn_gate_scale->src[0] == ffn_gate || ffn_gate_scale->src[1] == ffn_gate;
-        if (!up_has_mm || !gate_has_mm) {
-            return false;
-        }
-    }
-
-    if (has_bias) {
-        if (ffn_up_bias->op != expected_bias_op || ffn_gate_bias->op != expected_bias_op) {
-            return false;
-        }
-
-        if (expected_bias_op == GGML_OP_ADD) {
-            const bool up_has_mul   = ffn_up_bias->src[0] == ffn_up_bias_src || ffn_up_bias->src[1] == ffn_up_bias_src;
-            const bool gate_has_mul = ffn_gate_bias->src[0] == ffn_gate_bias_src || ffn_gate_bias->src[1] == ffn_gate_bias_src;
-            if (!up_has_mul || !gate_has_mul) {
-                return false;
-            }
-        } else { // GGML_OP_ADD_ID
-            if (ffn_up_bias->src[0] != ffn_up_bias_src || ffn_gate_bias->src[0] != ffn_gate_bias_src) {
-                return false;
-            }
-            if (ffn_up_bias->src[2] != ffn_up->src[2] || ffn_gate_bias->src[2] != ffn_gate->src[2]) {
-                return false;
-            }
-        }
-    }
-
-    if (ffn_up->src[0]->type != ffn_gate->src[0]->type || !ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
-        !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0])) {
-        return false;
-    }
-
-    // CR weights need their activations rotated first, not supported by the fused kernels
-    if (ffn_up->src[0]->type == GGML_TYPE_Q8_CR ||
-            ffn_up->src[0]->type == GGML_TYPE_Q5_CR ||
-            ffn_up->src[0]->type == GGML_TYPE_Q6_CR) {
-        return false;
-    }
-
-    if (ffn_up->src[1] != ffn_gate->src[1]) {
-        return false;
-    }
-
-    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
-        return false;
-    }
-
-    static constexpr std::array<ggml_glu_op, 3> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI };
-
-    if (std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) == valid_glu_ops.end()) {
-        return false;
-    }
-
-    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
-        return false;
-    }
-
-    return true;
-}
-
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
-    ggml_tensor *       src0 = tensor->src[0];
-    ggml_tensor *       src1 = tensor->src[1];
-    const ggml_tensor * dst  = tensor;
-
-    const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
-
-    bool use_mul_mat_vec_f =
-        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
-        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
-
-    const int cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
-
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
-        return false;
-    }
-
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
-        return false;
-    }
-
-
-    return use_mul_mat_vec_f;
-}
-
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
-    ggml_tensor *       src0 = tensor->src[0];
-    ggml_tensor *       src1 = tensor->src[1];
-    const ggml_tensor * dst  = tensor;
-
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-                                   src0->view_src;
-
-    const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S ||
-                               src0->type == GGML_TYPE_TQ3_4S);
-    bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && !is_tq_weight &&
-                             src0->type != GGML_TYPE_Q8_CR &&
-                             src0->type != GGML_TYPE_Q5_CR &&
-                             src0->type != GGML_TYPE_Q6_CR &&
-                             src1->type == GGML_TYPE_F32 &&
-                             dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
-
-    // fusion is not universally faster on Pascal
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (cc <= GGML_CUDA_CC_PASCAL) {
-        return false;
-    }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
-        return false;
-    }
-
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
-        return false;
-    }
-
-    return use_mul_mat_vec_q;
-}
-
-// GGML_TQ_MMQ: 0 = off, unset or any other value = native TQ MMQ prefill for every TQ type with a
-// config. Read once: it is a libc call per mul_mat node otherwise.
-static bool ggml_cuda_tq_mmq_env() {
-    static const bool env = [] {
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// GGML_TQ_MMQ: unset = native TQ MMQ prefill for TQ3_1S only, 0 = off, any other value = on for
+// every TQ type with a config. Read once: it is a libc call per mul_mat node otherwise.
+static int ggml_cuda_tq_mmq_env() {
+    static const int env = [] {
         const char * e = getenv("GGML_TQ_MMQ");
-        return e == nullptr || strcmp(e, "0") != 0;
+        return e == nullptr ? -1 : strcmp(e, "0") == 0 ? 0 : 1;
     }();
     return env;
 }
 
 static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
-    if (!ggml_cuda_tq_mmq_env()) {
+    const int env = ggml_cuda_tq_mmq_env();
+    if (env == 0 || (env == -1 && src0->type != GGML_TYPE_TQ3_1S)) {
         return false;
     }
 
@@ -3425,149 +3265,7 @@ static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
     return ggml_cuda_mmq_has_config(src0->type, src0->ne[1], cc, ggml_cuda_info().devices[id].smpbo);
 }
 
-// If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-// But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
-    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
-}
-
-// True when this process drives multiple GPUs of differing compute archs (e.g. an
-// RDNA4 gfx1201 + gfx1200 tensor-split). rocBLAS/Tensile caches a GEMM solution's code
-// object process-globally without the arch in the key, so the same problem run on both
-// archs reuses one arch's module on the other device -> "no kernel image is available"
-// (program ISA gfx1200 not compatible with device ISA gfx1201). Used to steer float
-// GEMMs onto ggml's own per-arch mmf kernel instead of cuBLAS.
-static bool ggml_cuda_mixed_gpu_archs() {
-#if defined(GGML_USE_HIP)
-    static const bool mixed = [] {
-        // a non-zero value sends float GEMMs back to rocBLAS, to test a ROCm that has
-        // ROCm/rocm-libraries#4781
-        const char * no_workaround = getenv("GGML_CUDA_NO_MIXED_ARCH_WORKAROUND");
-        if (no_workaround != nullptr && std::atoi(no_workaround) != 0) {
-            return false;
-        }
-        const ggml_cuda_device_info & info = ggml_cuda_info();
-        for (int id = 1; id < info.device_count; ++id) {
-            if (info.devices[id].cc != info.devices[0].cc) {
-                return true;
-            }
-        }
-        return false;
-    }();
-    return mixed;
-#else
-    // cuBLAS has no cross-arch code-object cache, so mixed NVIDIA archs keep the cuBLAS path.
-    return false;
-#endif // defined(GGML_USE_HIP)
-}
-
-// mmf can substitute for cuBLAS on the mixed-arch path, but its non-MUL_MAT_ID kernel
-// only handles up to 16 dst columns per launch. Slice src1/dst along the column (ne[1])
-// dimension and run mmf per <=16-column block. Requires a 2D problem (ne[2]==ne[3]==1)
-// and contiguous column stride, which the caller checks via ggml_cuda_can_chunk_mmf.
-static void ggml_cuda_mul_mat_f_chunked(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int64_t ncols = src1->ne[1];
-    for (int64_t c0 = 0; c0 < ncols; c0 += 16) {
-        const int64_t cn = MIN((int64_t) 16, ncols - c0);
-        ggml_tensor s1 = *src1;
-        s1.ne[1] = cn;
-        s1.data  = (char *) src1->data + c0*src1->nb[1];
-        ggml_tensor d = *dst;
-        d.ne[1] = cn;
-        d.data  = (char *) dst->data + c0*dst->nb[1];
-        ggml_cuda_mul_mat_f(ctx, src0, &s1, nullptr, &d);
-    }
-}
-
-// mmf casts src1 to the src0 type, so it cannot keep the F32 precision requested for a F16/BF16 src0
-static bool ggml_cuda_mul_mat_needs_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst) {
-    return dst->op_params[0] == GGML_PREC_F32 && src0->type != GGML_TYPE_F32;
-}
-
-// The mixed-arch chunked-mmf workaround applies only to a 2D float GEMM whose src0 meets
-// mmf's structural preconditions (checked with a representative 16-column batch).
-static bool ggml_cuda_can_chunk_mmf(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (!ggml_cuda_mixed_gpu_archs()) {
-        return false;
-    }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_is_quantized(src0->type)) {
-        return false;
-    }
-    if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
-        return false;
-    }
-    if (ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(src1)) {
-        return false;
-    }
-    if (ggml_cuda_mul_mat_needs_f32_src1(src0, dst)) {
-        return false;
-    }
-    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    return ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, /*src1_ncols=*/16, /*mul_mat_id=*/false);
-}
-
-// mmvf fallback of the mixed-arch chunked-mmf workaround for a float src0 that mmf cannot
-// take (e.g. an F32 MoE router on RDNA4, which has no F32 MMA, so ggml_cuda_should_use_mmf
-// declines it and the cuBLAS path aborts with the rocBLAS/Tensile cross-arch mismatch).
-// Slice along ne[1] and run mmvf per <=MMVF_MAX_BATCH_SIZE block.
-static void ggml_cuda_mul_mat_vec_f_chunked(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    // One launch instead of ncols/MMVF_MAX_BATCH_SIZE: view the full column blocks of src1/dst
-    // as channels of MMVF_MAX_BATCH_SIZE columns each and let mmvf broadcast the single src0
-    // channel over them (channel_x = channel_dst / channel_ratio).
-    const int64_t ncols   = src1->ne[1];
-    const int64_t nfull   = ncols / MMVF_MAX_BATCH_SIZE;
-    const int64_t c_tail  = nfull * MMVF_MAX_BATCH_SIZE;
-    if (nfull > 0) {
-        ggml_tensor s1 = *src1;
-        s1.ne[1] = MMVF_MAX_BATCH_SIZE;
-        s1.ne[2] = nfull;
-        s1.nb[2] = MMVF_MAX_BATCH_SIZE*src1->nb[1];
-        s1.nb[3] = nfull*s1.nb[2];
-        ggml_tensor d = *dst;
-        d.ne[1] = MMVF_MAX_BATCH_SIZE;
-        d.ne[2] = nfull;
-        d.nb[2] = MMVF_MAX_BATCH_SIZE*dst->nb[1];
-        d.nb[3] = nfull*d.nb[2];
-        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
-    }
-    if (c_tail < ncols) {
-        ggml_tensor s1 = *src1;
-        s1.ne[1] = ncols - c_tail;
-        s1.data  = (char *) src1->data + c_tail*src1->nb[1];
-        ggml_tensor d = *dst;
-        d.ne[1] = ncols - c_tail;
-        d.data  = (char *) dst->data + c_tail*dst->nb[1];
-        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
-    }
-}
-
-static bool ggml_cuda_can_chunk_mmvf(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (!ggml_cuda_mixed_gpu_archs()) {
-        return false;
-    }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_is_quantized(src0->type)) {
-        return false;
-    }
-    if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
-        return false;
-    }
-    if (ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(src1)) {
-        return false;
-    }
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    // mmvf is the only F32-precision kernel here for a F16/BF16 src0: ne11 = 1 checks the layout only and skips the speed limit for wide weights
-    const int64_t ne11 = ggml_cuda_mul_mat_needs_f32_src1(src0, dst) ? 1 : MMVF_MAX_BATCH_SIZE;
-    return ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11);
-}
-
-
-static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
     // Q8_CR weights are stored rotated: rotate the activations with the same
     // matrix and run the standard Q8_0 kernels (the rotations cancel)
     ggml_cuda_pool_alloc<float> src1_rot_buf;
@@ -3701,8 +3399,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // A padded view in a compute buffer cannot have its padding cleared (see ggml_cuda_bad_padding_clear)
-    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
+    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+    // Therefore, in such cases use cuBLAS.
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -3839,22 +3540,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    if (ggml_cuda_can_chunk_mmf(ctx, src0, src1, dst)) {
-        // Heterogeneous-arch multi-GPU: the cuBLAS call below aborts with a rocBLAS/Tensile
-        // cross-arch code-object mismatch (see ggml_cuda_mixed_gpu_archs). Run this large-batch
-        // float GEMM through ggml's own per-arch mmf kernel in <=16-column slices instead.
-        ggml_cuda_mul_mat_f_chunked(ctx, src0, src1, dst);
-        return;
-    }
-
-    if (ggml_cuda_can_chunk_mmvf(ctx, src0, src1, dst)) {
-        // Same mixed-arch guard, for a float src0 that mmf declines (e.g. an F32 MoE router
-        // on RDNA4, which has no F32 MMA). Route it through ggml's per-arch mmvf kernel in
-        // <=MMVF_MAX_BATCH_SIZE slices rather than the cross-arch-unsafe cuBLAS GEMM.
-        ggml_cuda_mul_mat_vec_f_chunked(ctx, src0, src1, dst);
-        return;
-    }
-
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
 }
@@ -3964,14 +3649,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // Pre-rotates the activation once, then runs MMQ_ID with the TQ4_1S int8-centroid load_tiles,
         // avoiding the 2x-slower dequant-to-f16 cuBLAS fallback so native (GGML_TQ_NATIVE) experts
         // keep their ~1.7x-smaller 5bpw footprint without a prefill penalty. See ggml_cuda_tq_mmq_env.
-        // ggml_cuda_mul_mat_q asserts packed ids rows (ids->nb[0] == 4) and refuses to clear the
-        // padding of a padded src0 view in a compute buffer. Those two layouts keep the sorted
-        // per-expert path below, as they did before MMQ was on by default.
         if (is_tq_weight_id && (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S ||
                                 src0->type == GGML_TYPE_TQ3_4S)
                 && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
-                && ggml_is_contiguous(src1) && ids->nb[0] == ggml_element_size(ids)
-                && !ggml_cuda_bad_padding_clear(src0) && ggml_cuda_tq_mmq_supported(src0, cc)) {
+                && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
             if (src0->type == GGML_TYPE_TQ3_1S || src0->type == GGML_TYPE_TQ3_4S) {
                 ggml_cuda_mul_mat_id_tq3_1s_mmq(ctx, src0, src1, ids, dst);
             } else {
