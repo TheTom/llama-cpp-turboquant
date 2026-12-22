@@ -3265,6 +3265,13 @@ static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
     return ggml_cuda_mmq_has_config(src0->type, src0->ne[1], cc, ggml_cuda_info().devices[id].smpbo);
 }
 
+// If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+// But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
+    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
     // Q8_CR weights are stored rotated: rotate the activations with the same
     // matrix and run the standard Q8_0 kernels (the rotations cancel)
@@ -3399,11 +3406,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    // A padded view in a compute buffer cannot have its padding cleared (see ggml_cuda_bad_padding_clear), so use cuBLAS.
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -3652,7 +3656,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (is_tq_weight_id && (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S ||
                                 src0->type == GGML_TYPE_TQ3_4S)
                 && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
-                && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
+                && ggml_is_contiguous(src1)
+                // ggml_cuda_mul_mat_q asserts packed ids rows (ids->nb[0] == 4) and refuses to clear the
+                // padding of a padded src0 view in a compute buffer. Those two layouts keep the sorted
+                // per-expert path below, as they did before MMQ was on by default.
+                && ids->nb[0] == ggml_element_size(ids)
+                && !ggml_cuda_bad_padding_clear(src0)
+                && ggml_cuda_tq_mmq_supported(src0, cc)) {
             if (src0->type == GGML_TYPE_TQ3_1S || src0->type == GGML_TYPE_TQ3_4S) {
                 ggml_cuda_mul_mat_id_tq3_1s_mmq(ctx, src0, src1, ids, dst);
             } else {
