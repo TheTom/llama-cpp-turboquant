@@ -20,9 +20,14 @@ static constexpr __host__ __device__ bool ggml_cuda_fattn_softcap_has_code(const
     return D == 128 || D == 256 || D == 512;
 }
 
-// AMD WMMA flash_attn_ext_f16 instances: at least 16 columns, GQA packing (ncols2 > 1), DKQ <= 128.
+// AMD WMMA flash_attn_ext_f16 instances: at least 16 columns and GQA packing (ncols2 > 1).
+//
+// The head size is not capped: the dispatch sends DKQ <= 256 to this path and the instances for
+// it are compiled and correct. The fork's base capped it at 128 because its own dispatch had the
+// same cap, so the predicate mirrored a limit that upstream's newer FA no longer has.
 static constexpr __host__ __device__ bool ggml_cuda_fattn_amd_wmma_has_code(const int DKQ, const int ncols1, const int ncols2) {
-    return ncols1*ncols2 >= 16 && ncols2 != 1 && DKQ <= 128;
+    GGML_UNUSED(DKQ);
+    return ncols1*ncols2 >= 16 && ncols2 != 1;
 }
 
 // log(2) = 0.6931, by adding this to the KQ maximum used for the softmax the numerical range representable
