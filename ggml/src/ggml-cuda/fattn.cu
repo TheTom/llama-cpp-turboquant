@@ -3299,7 +3299,7 @@ static bool ggml_cuda_fattn_turbo_type(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -3621,6 +3621,78 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return tile_kernel;
+}
+
+// The (ncols1, ncols2) instance the generic MMA-f16 launch path picks, so that the selector can
+// check the instance that will actually be launched (#251). Mirrors
+// ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1. The sparse variant at ncols1 = 1 is not
+// reachable on AMD WMMA: shall_use_sparse needs Turing MMA or MFMA.
+static int ggml_cuda_fattn_mma_ncols1(const int cc, const int DKQ, const int ncols2, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const int64_t ne1 = Q->ne[1];
+
+    if (ncols2 <= 8 && turing_mma_available(cc) && ne1 <= 8/ncols2) {
+        return 8/ncols2;
+    }
+    if (ncols2 <= 16 && ne1 <= 16/ncols2) {
+        return 16/ncols2;
+    }
+    if (ne1 <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+        return 32/ncols2;
+    }
+    return 64/ncols2;
+}
+
+// Whether the kernel family picked above has device code for this op: the same predicates as the
+// kernel guards, and for MMA on AMD WMMA the (ncols1, ncols2) instance the launcher will pick (#251).
+static bool ggml_cuda_fattn_kernel_has_code(const best_fattn_kernel kernel, const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const bool use_logit_softcap = logit_softcap != 0.0f;
+
+    switch (kernel) {
+        case BEST_FATTN_KERNEL_MMA_F16:
+            if (use_logit_softcap && !ggml_cuda_fattn_softcap_has_code(K->ne[0])) {
+                return false;
+            }
+            if (amd_wmma_available(cc)) {
+                const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+                const int ncols1 = ggml_cuda_fattn_mma_ncols1(cc, K->ne[0], ncols2, dst);
+                return ggml_cuda_fattn_amd_wmma_has_code(K->ne[0], ncols1, ncols2);
+            }
+            return true;
+        case BEST_FATTN_KERNEL_TILE:
+            return !use_logit_softcap || ggml_cuda_fattn_softcap_has_code(V->ne[0]);
+        case BEST_FATTN_KERNEL_VEC:
+            return !use_logit_softcap || ggml_cuda_fattn_softcap_has_code(K->ne[0]);
+        default:
+            return true;
+    }
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_pick_fattn_kernel(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE) {
+        return kernel;
+    }
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (ggml_cuda_fattn_kernel_has_code(kernel, cc, dst)) {
+        return kernel;
+    }
+
+    // An AMD WMMA shape without an instance falls back to the tile kernel, which the selection above already uses for
+    // these head sizes at smaller batches. Anything else, e.g. a logit softcap at a head size no kernel compiles, is
+    // declined, so supports_op routes the op elsewhere instead of launching a kernel with no code.
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && amd_wmma_available(cc) &&
+            ggml_cuda_fattn_kernel_has_code(BEST_FATTN_KERNEL_TILE, cc, dst)) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+    return BEST_FATTN_KERNEL_NONE;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
