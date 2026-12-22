@@ -1572,7 +1572,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char nmse_str[12] = {0};
                 char mixed_str[12] = {0};
 
-                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
+                // the turbo cache types need a backend that can hold them: the GPU
+                // backends can and so can the CPU, the other CPU based devices (BLAS)
+                // cannot, and the model load aborts there
+                const bool turbo_cache = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
+                                         type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 ||
+                                         type_k == GGML_TYPE_TURBO6_0 || type_v == GGML_TYPE_TURBO2_0 ||
+                                         type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0 ||
+                                         type_v == GGML_TYPE_TURBO5_0 || type_v == GGML_TYPE_TURBO6_0;
+                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
+                            (turbo_cache && !dc.devs.empty() &&
+                             ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                             strcmp(ggml_backend_dev_name(dc.devs[0]), "CPU") != 0);
                 bool test_executed = false;
                 bool test_ok = true;
                 if (!skip) {
