@@ -2202,11 +2202,11 @@ llm_graph_qkv llm_graph_context::build_qkv(
             cb(Vcur, "Vcur_clamped", il);
         }
         if (reshape) {
-            // the head dim of a turbo K/V cache is padded to a multiple of 128, so the
-            // reshape has to use the width the tensor has, not the width of the model
-            Qcur = ggml_reshape_3d(ctx0, Qcur, Qcur->ne[0], n_head_q, n_tokens);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, Kcur->ne[0], n_head_k, n_tokens);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, Vcur->ne[0], n_head_v, n_tokens);
+            // a turbo K/V cache pads the head dim to a multiple of 128, but the padding
+            // is added when the cache is written, so the head dim of the model is used here
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_k, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_v, n_tokens);
         }
     }
 
