@@ -3266,7 +3266,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             q = ggml_pad(ctx0, q, pad, 0, 0, 0);
         }
         if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
-        ggml_tensor * innerq_scale = mctx ? mctx->get_turbo_innerq_scale_inv() : nullptr;
+        ggml_tensor * innerq_scale = mctx ? mctx->get_turbo_innerq_scale_inv(il) : nullptr;
         q = ggml_turbo_wht(ctx0, q, 0, 0, innerq_scale);  // 0 = forward
     }
 
