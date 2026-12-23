@@ -822,7 +822,8 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
-            throw std::runtime_error("MoE cache requires a MoE model");
+            LLAMA_LOG_INFO("%s: skipping MoE cache for non-MoE model (e.g. dense draft model)\n", __func__);
+            return;
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
