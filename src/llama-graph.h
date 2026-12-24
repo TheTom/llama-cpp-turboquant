@@ -304,6 +304,14 @@ uint32_t llm_graph_n_spans_max(const llama_cparams & cparams);
 // at most n_tokens, since a span has 1 token or more
 uint32_t llm_graph_n_spans(const llama_cparams & cparams, uint32_t n_tokens);
 
+// remove the columns that a turbo cache added to every head of an attention output:
+// the output has the padded width of the V cache, the model expects the head dim
+ggml_tensor * llama_graph_unpad_v(
+        ggml_context * ctx0,
+        ggml_tensor * cur,
+        int64_t orig_v_head,
+        int64_t padded_v_head);
+
 // number of pooled rows, fixed when pooling spans to avoid a realloc
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
 

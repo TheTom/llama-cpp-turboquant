@@ -3717,6 +3717,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     return cur;
 }
 
+ggml_tensor * llama_graph_unpad_v(
+        ggml_context * ctx0,
+        ggml_tensor * cur,
+        int64_t orig_v_head,
+        int64_t padded_v_head) {
+    if (padded_v_head == orig_v_head) {
+        return cur;
+    }
+
+    GGML_ASSERT(cur->ne[0] % padded_v_head == 0);
+    const int64_t n_head_v = cur->ne[0] / padded_v_head;
+    const int64_t n_tokens = cur->ne[1];
+
+    cur = ggml_reshape_3d(ctx0, cur, padded_v_head, n_head_v, n_tokens);
+    cur = ggml_view_3d(ctx0, cur, orig_v_head, n_head_v, n_tokens,
+            cur->nb[1], cur->nb[2], 0);
+    cur = ggml_cont(ctx0, cur);
+    return ggml_reshape_2d(ctx0, cur, orig_v_head * n_head_v, n_tokens);
+}
+
 llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
     auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
 
