@@ -179,7 +179,6 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --cache-type-k <type>     K cache type (default: f16)\n");
     LOG("  --cache-type-v <type>     V cache type (default: f16)\n");
-    LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2028,16 +2027,6 @@ int main(int argc, char ** argv) {
                 type_v = common_parse_kv_cache_type(argv[++i]);
                 if (type_v == GGML_TYPE_COUNT) {
                     LOG_ERR("%s: invalid V cache type: %s\n", __func__, argv[i]);
-                    return 1;
-                }
-            } else {
-                usage(argv);
-                return 1;
-            }
-        } else if (strcmp(argv[i], "--rpc") == 0) {
-            if (i + 1 < argc) {
-                // must precede -b so that the RPC devices can be selected by name
-                if (!add_rpc_devices(argv[++i])) {
                     return 1;
                 }
             } else {
