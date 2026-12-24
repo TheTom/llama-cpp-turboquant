@@ -258,8 +258,18 @@ static void turbo_innerq_finalize(int group_size) {
                    __func__, count, max_ratio, min_ratio);
 }
 
+// shape of the last turbo set_rows, for turbo_innerq_poll
+static int     innerq_seen_group_size = 0;
+static int64_t innerq_seen_ne00       = 0;
+
 // Host: called before each set_rows kernel launch
-static void turbo_innerq_check_finalize(int group_size, int64_t ne00) {
+// capturing: the stream records a CUDA graph. The device reads and writes below are
+// not allowed then, turbo_innerq_poll does them before the next capture or replay.
+static void turbo_innerq_check_finalize(int group_size, int64_t ne00, bool capturing = false) {
+    innerq_seen_group_size = group_size;
+    innerq_seen_ne00       = ne00;
+    if (capturing) return;
+
     if (!innerq_initialized) {
         turbo_innerq_init();
     }
@@ -291,6 +301,13 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00) {
             turbo_innerq_finalize(group_size);
         }
     }
+}
+
+// Host: called before a graph is captured or replayed, where no set_rows host code can check
+static void turbo_innerq_poll(void) {
+    if (innerq_seen_group_size == 0) return;
+    if (innerq_initialized && innerq_enabled != 1) return;
+    turbo_innerq_check_finalize(innerq_seen_group_size, innerq_seen_ne00);
 }
 
 // ---- 4-bit centroids (Lloyd-Max for N(0, 1/128)) ----

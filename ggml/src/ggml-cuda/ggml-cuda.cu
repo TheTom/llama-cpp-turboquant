@@ -6098,6 +6098,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (use_cuda_graph) {
+        // InnerQ calibration check: set_rows cannot do it while capturing, and does not run on replay
+        ggml_cuda_turbo_innerq_poll();
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {

@@ -9,5 +9,9 @@
 // Called from set-rows.cu after InnerQ finalization to publish scale_inv
 void turbo_innerq_publish(const float * scale_inv, int group_size);
 
+// Called from ggml-cuda.cu before a CUDA graph is captured or replayed: the calibration
+// check of set_rows cannot touch the device while its stream is capturing
+void ggml_cuda_turbo_innerq_poll(void);
+
 // Calibrated scale_inv (INNERQ_MAX_CHANNELS floats), nullptr until calibration is final
 const float * turbo_innerq_get_scale_inv(void);
