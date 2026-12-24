@@ -2276,6 +2276,17 @@ void common_prompt_checkpoint::load_tgt(
     }
 }
 
+bool common_prompt_checkpoint::try_load_tgt(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_state_seq_flags flags) const {
+    if (ctx == nullptr || data_tgt.empty()) {
+        return true;
+    }
+
+    return llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags) == data_tgt.size();
+}
+
 void common_prompt_checkpoint::load_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2292,6 +2303,17 @@ void common_prompt_checkpoint::load_dft(
     if (n != data_dft.size()) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_dft.size(), n);
     }
+}
+
+bool common_prompt_checkpoint::try_load_dft(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_state_seq_flags flags) const {
+    if (ctx == nullptr || data_dft.empty()) {
+        return true;
+    }
+
+    return llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags) == data_dft.size();
 }
 
 void common_prompt_checkpoint::clear_tgt() {
