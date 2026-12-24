@@ -9,6 +9,10 @@ on:
       '.github/workflows/hip-quality-check.yml',
       '**/*.cu',
       '**/*.cuh',
+      'ggml/src/ggml-hip/CMakeLists.txt',
+      'ggml/src/ggml-cuda/vendors/hip.h',
+      'scripts/hip/gcn-cdna-metrics.py',
+      'scripts/hip/test_gcn_cdna_metrics.py',
       'scripts/hip/gcn-cdna-vgpr-check.py'
     ]
 
@@ -18,6 +22,10 @@ on:
       '.github/workflows/hip-quality-check.yml',
       '**/*.cu',
       '**/*.cuh',
+      'ggml/src/ggml-hip/CMakeLists.txt',
+      'ggml/src/ggml-cuda/vendors/hip.h',
+      'scripts/hip/gcn-cdna-metrics.py',
+      'scripts/hip/test_gcn_cdna_metrics.py',
       'scripts/hip/gcn-cdna-vgpr-check.py'
     ]
 
