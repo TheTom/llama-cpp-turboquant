@@ -108,10 +108,12 @@ static __device__ void moe_block_excl_scan(const volatile int32_t * in, int32_t 
 // Block (SCAN_EX, SCAN_CH), one column of threads per expert. Turns each expert's
 // per-block counts into exclusive offsets of the blocks within the expert, and writes
 // the expert's total. The last block to finish then scans the totals into the experts'
-// offsets.
+// offsets. tpe is volatile: the totals are written by every block and read by the last
+// one, and the fence orders the stores but does not by itself make them visible to the
+// other blocks.
 static __global__ void __launch_bounds__(MOE_DEVSORT_SCAN_NT)
 k_moe_block_scan(int32_t * __restrict__ blk_count, int n_blocks, int n_experts,
-                 int32_t * __restrict__ tpe, int32_t * __restrict__ offsets, int32_t * __restrict__ n_done) {
+                 volatile int32_t * __restrict__ tpe, int32_t * __restrict__ offsets, int32_t * __restrict__ n_done) {
     __shared__ int32_t s_sum[MOE_DEVSORT_SCAN_CH][MOE_DEVSORT_SCAN_EX + 1];
     __shared__ bool    s_last;
 
