@@ -763,6 +763,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         cb(out, "attn_comp", il);
     }
 
+    // the attention output has the width of the V cache, which a turbo cache pads to a
+    // multiple of 128, so the padded columns of every head are removed here
+    out = llama_graph_unpad_v(ctx0, out, n_embd_head, out->ne[0] / n_head);
     out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
     out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
             freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);

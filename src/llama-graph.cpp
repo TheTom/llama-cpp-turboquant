@@ -3456,7 +3456,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     return cur;
 }
 
-static ggml_tensor * llama_graph_unpad_v(
+ggml_tensor * llama_graph_unpad_v(
         ggml_context * ctx0,
         ggml_tensor * cur,
         int64_t orig_v_head,
