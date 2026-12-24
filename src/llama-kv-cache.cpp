@@ -77,6 +77,25 @@ static ggml_tensor * ggml_mul_mat_aux(
 
 #define INNERQ_MAX_CHANNELS 128
 
+// Two runs with the same model and settings calibrate scales that differ in the last bits
+// (1.6e-07 relative seen on 2 HIP devices: the kernel adds the squares in no fixed order).
+// Cells stored with one and read with the other are off by that factor, far below the error of
+// the finest turbo type (about 1e-02), so such scales count as the same one.
+// Another strength or calibration text differs by 1e-02 or more.
+#define INNERQ_SAME_SCALE_REL 1e-5f
+
+static bool turbo_innerq_same_scale(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (!(std::fabs(a[i] - b[i]) <= INNERQ_SAME_SCALE_REL * std::fabs(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // set in the layer count of a saved stream when its cells are stored with an InnerQ scale; the scale_inv follows.
 // A reader without InnerQ support rejects such a state as a layer count mismatch
 #define LLAMA_STATE_KV_INNERQ_FLAG 0x80000000u
@@ -3271,8 +3290,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         innerq_scale_inv.resize(INNERQ_MAX_CHANNELS);
         io.read(innerq_scale_inv.data(), INNERQ_MAX_CHANNELS * sizeof(float));
     }
+    for (const float s : innerq_scale_inv) {
+        if (!std::isfinite(s) || s <= 0.0f) {
+            LLAMA_LOG_ERROR("%s: invalid InnerQ scale in the state\n", __func__);
+            return false;
+        }
+    }
     // the saved cells only match a cache that stores with the same InnerQ scale
-    const bool innerq_differs = innerq_saved != turbo_innerq_updated || (innerq_saved && innerq_scale_inv != turbo_innerq_active);
+    const bool innerq_differs = innerq_saved != turbo_innerq_updated || (innerq_saved && !turbo_innerq_same_scale(innerq_scale_inv, turbo_innerq_active));
     if (innerq_differs) {
         size_t n_used = 0;
         for (const auto & c : v_cells) {

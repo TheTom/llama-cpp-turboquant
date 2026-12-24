@@ -841,6 +841,13 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
     for (size_t i = 0; i < scale_alt.size(); i++) {
         scale_alt[i] = i % 2 == 0 ? 0.5f : 2.0f;
     }
+    // scale_alt as another run would calibrate it (last bits differ), and one that is really another
+    std::vector<float> scale_near(128);
+    std::vector<float> scale_far(128);
+    for (size_t i = 0; i < scale_alt.size(); i++) {
+        scale_near[i] = scale_alt[i] * (i % 3 == 0 ? 1.0f + 3e-7f : i % 3 == 1 ? 1.0f - 3e-7f : 1.0f);
+        scale_far[i]  = scale_alt[i] * (i % 3 == 0 ? 1.0f + 1e-3f : 1.0f);
+    }
 
     bool all_ok = true;
     // LLAMA: one cache. GEMMA3: a base and a sliding window cache
@@ -879,6 +886,15 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
             diff_uni = innerq_test_max_diff(logits_uni, logits_ref);
         }
 
+        std::vector<uint8_t> state_near;
+        std::vector<uint8_t> state_far;
+        for (const bool is_near : {true, false}) {
+            innerq_test_scale_inv = is_near ? scale_near.data() : scale_far.data();
+            auto other = innerq_test_ctx(arch, seed);
+            innerq_test_decode(other.second.get(), tokens, 0, n_prompt, 0);
+            (is_near ? state_near : state_far) = innerq_test_save(other.second.get(), 0);
+        }
+
         innerq_test_scale_inv = scale_alt.data();
         auto alt = innerq_test_ctx(arch, seed);
         llama_context * lctx = alt.second.get();
@@ -902,6 +918,17 @@ static int test_turbo_innerq(const llm_arch target_arch, const size_t seed, cons
         ok = !innerq_test_restore(lctx, state_ref, 1);
         check("unscaled state next to scaled cells is rejected", ok, 0.0);
         check("sequence 0 is intact after the rejection", innerq_test_save(lctx, 0) == state_seq0, 0.0);
+
+        // nor can a state with a scale that is really another one
+        ok = !innerq_test_restore(lctx, state_uni, 1) && !innerq_test_restore(lctx, state_far, 1);
+        check("states with another scale next to them are rejected", ok && innerq_test_save(lctx, 0) == state_seq0, 0.0);
+
+        // a state of another run with the same calibration (last bits differ) can: the active scale stays
+        check("scale of another run differs", state_near != state_alt, 0.0);
+        ok = innerq_test_restore(lctx, state_near, 1);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 1), logits_alt) : -1.0;
+        check("state of another run next to scaled cells", ok && diff <= tol, diff);
+        check("sequence 0 and the active scale are unchanged", innerq_test_save(lctx, 0) == state_seq0, 0.0);
 
         // empty cache: it takes over the scale of the state
         llama_memory_clear(llama_get_memory(lctx), true);
