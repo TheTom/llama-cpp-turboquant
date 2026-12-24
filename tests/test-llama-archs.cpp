@@ -1145,7 +1145,7 @@ static bool check_causal_attn_toggle(
 
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref, const ggml_type type_k, const ggml_type type_v) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
     const uint32_t n_draft_max = 2;
@@ -1156,6 +1156,8 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
+    ctx_params.type_k          = type_k;
+    ctx_params.type_v          = type_v;
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
@@ -1653,7 +1655,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev, type_k, type_v);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
