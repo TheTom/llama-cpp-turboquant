@@ -3368,15 +3368,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // GPU is not left idle copying ids to the host and sorting token-slots by expert on
     // the CPU. Set GGML_MOE_HOST_ROUTE=1 to force the original host-side routing loop.
     static const bool moe_host_route = (getenv("GGML_MOE_HOST_ROUTE") != nullptr);
-    if (!moe_host_route) {
+    if (!moe_host_route && ne02 <= GGML_CUDA_MOE_DEVSORT_MAX_EXPERTS) {
         ggml_cuda_pool_alloc<int32_t> tpe_dev(ctx.pool(), ne02);
-        ggml_cuda_pool_alloc<int32_t> off_dev(ctx.pool(), ne02);
-        ggml_cuda_pool_alloc<int32_t> fill_dev(ctx.pool(), ne02);
+        ggml_cuda_pool_alloc<int32_t> scratch_dev(ctx.pool(),
+            ggml_cuda_moe_sorted_ids_scratch_size((int)ne12, (int)n_expert_used, (int)ne02));
         ggml_cuda_moe_build_sorted_ids(
             ids->data, (int)ne12, (int)n_expert_used, (int)ne02, (int)ne11,
             ids->nb[0], ids->nb[1],
             ids_buf_dev.ptr, ids_buf_dev.ptr + ne_get_rows,
-            tpe_dev.ptr, off_dev.ptr, fill_dev.ptr, stream);
+            tpe_dev.ptr, scratch_dev.ptr, stream);
         // Only tokens_per_expert (ne02 ints) needs to reach the host, for GEMM sizing.
         CUDA_CHECK(cudaMemcpyAsync(tokens_per_expert.data(), tpe_dev.ptr, ne02*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
