@@ -329,6 +329,25 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+
+    // llama-bench reports the effective cache types. An MLA cache has no V tensor, which crashed
+    // type_v(). Each memory type reports both types or neither (GGML_TYPE_COUNT). The cache can
+    // rewrite turbo types (auto-asymmetric K, layer-adaptive types), so only other types must match.
+    const ggml_type eff_type_k = llama_get_kv_cache_type_k(lctx.get());
+    const ggml_type eff_type_v = llama_get_kv_cache_type_v(lctx.get());
+    const bool none  = eff_type_k == GGML_TYPE_COUNT && eff_type_v == GGML_TYPE_COUNT;
+    const bool both  = eff_type_k != GGML_TYPE_COUNT && eff_type_v != GGML_TYPE_COUNT;
+    const auto is_turbo = [](const ggml_type type) {
+        return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
+               type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0;
+    };
+    const bool turbo = is_turbo(ctx_params.type_k) || is_turbo(ctx_params.type_v);
+    const bool same  = eff_type_k == ctx_params.type_k && eff_type_v == ctx_params.type_v;
+    if (!none && !(both && (turbo || same))) {
+        throw std::runtime_error(std::string("unexpected KV cache types: ") +
+            (eff_type_k == GGML_TYPE_COUNT ? "none" : ggml_type_name(eff_type_k)) + ", " +
+            (eff_type_v == GGML_TYPE_COUNT ? "none" : ggml_type_name(eff_type_v)));
+    }
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
