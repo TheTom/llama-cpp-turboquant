@@ -4445,6 +4445,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+    if (device->properties.limits.maxComputeWorkGroupInvocations >= 256u && device->properties.limits.maxComputeWorkGroupSize[0] >= 256u) {
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_i32, "top_k_rows_i32", top_k_rows_i32_len, top_k_rows_i32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {256u}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_f16, "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {256u}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_f32, "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {256u}, 1);
+    }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -8766,6 +8771,121 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+}
+
+static bool ggml_vk_top_k_rows_supported(const vk_device & device, const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    if (id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+        return false;
+    }
+    if (!device->pipeline_top_k_rows_i32 || !device->pipeline_top_k_rows_f16 || !device->pipeline_top_k_rows_f32) {
+        return false;
+    }
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const ggml_tensor * extra  = op->src[3];
+    if (top_k == nullptr || top_k->type != GGML_TYPE_I32 || !ggml_is_contiguous(top_k)) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(op)) {
+        return false;
+    }
+    if ((score && !ggml_is_contiguous(score)) || (blocks && !ggml_is_contiguous(blocks)) || (extra && !ggml_is_contiguous(extra))) {
+        return false;
+    }
+    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_kv <= 0 || n_group < 1 || n_group > 32) {
+        return false;
+    }
+    const uint64_t n_pick   = (uint64_t)(blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv));
+    const uint64_t n_grp1   = (uint64_t)((top_k->ne[1] + n_group - 1) / n_group);
+    const uint64_t n_groups = n_grp1 * (uint64_t)top_k->ne[2] * (uint64_t)top_k->ne[3];
+    if (n_groups == 0 || n_groups > device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return false;
+    }
+    const uint64_t scratch_sz = n_groups * n_pick * sizeof(uint32_t);
+    if (scratch_sz > device->properties.limits.maxStorageBufferRange ||
+        scratch_sz > device->max_buffer_size ||
+        scratch_sz > device->max_memory_allocation_size) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+    VK_LOG_DEBUG("ggml_vk_top_k_rows(" << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
+
+    vk_pipeline pipeline = nullptr;
+    switch (dst->type) {
+        case GGML_TYPE_I32: pipeline = ctx->device->pipeline_top_k_rows_i32; break;
+        case GGML_TYPE_F16: pipeline = ctx->device->pipeline_top_k_rows_f16; break;
+        case GGML_TYPE_F32: pipeline = ctx->device->pipeline_top_k_rows_f32; break;
+        default: GGML_ABORT("unsupported top_k_rows dst type");
+    }
+    GGML_ASSERT(pipeline != nullptr);
+
+    const int32_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const uint32_t n_pick   = (uint32_t)(blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv));
+    const uint32_t n_grp1   = (uint32_t)((top_k->ne[1] + n_group - 1) / n_group);
+    const uint32_t n_groups = n_grp1 * (uint32_t)top_k->ne[2] * (uint32_t)top_k->ne[3];
+    const uint64_t scratch_sz = std::max<uint64_t>(4u, (uint64_t)n_groups * n_pick * sizeof(uint32_t));
+
+    if (ctx->prealloc_size_x < scratch_sz) {
+        ctx->prealloc_size_x = scratch_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->prealloc_x_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
+    const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
+    const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
+    const vk_subbuffer r_buf = { ctx->prealloc_x, 0, scratch_sz };
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    auto misalign_elem = [&](const ggml_tensor * t) -> uint32_t {
+        return t ? (uint32_t)(get_misalign_bytes(ctx, t) / ggml_type_size(t->type)) : 0u;
+    };
+
+    vk_op_top_k_rows_push_constants pc = {
+        (uint32_t)n_kv,
+        (uint32_t)dst->ne[0],
+        (uint32_t)n_group,
+        (uint32_t)top_k->ne[0],
+        n_pick,
+        blocks ? (uint32_t)blocks->ne[0] : 0u,
+        extra  ? (uint32_t)extra->ne[0]  : 0u,
+        score  ? 1u : 0u,
+        dst->type == GGML_TYPE_F16 ? 0xFC00u : 0xFF800000u,
+        (uint32_t)top_k->ne[1],
+        n_grp1,
+        (uint32_t)top_k->ne[2],
+        ggml_vk_nb_elem(dst, 1),
+        ggml_vk_nb_elem(dst, 2),
+        ggml_vk_nb_elem(dst, 3),
+        misalign_elem(top_k),
+        misalign_elem(score),
+        misalign_elem(blocks),
+        misalign_elem(extra),
+        misalign_elem(dst),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, r_buf, d_buf }, pc, { n_groups, 1, 1 });
+    ctx->prealloc_x_need_sync = true;
 }
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -15113,6 +15233,17 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_CUSTOM:
+        {
+            const char * id = ggml_internal_op_id(node);
+            if (id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                ggml_vk_top_k_rows(ctx, compute_ctx, node);
+            } else {
+                GGML_ABORT("unsupported GGML_OP_CUSTOM in ggml-vulkan: %s", id ? id : "null");
+            }
+        }
+        break;
+
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
 
@@ -18652,6 +18783,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 return true;
             }
+        case GGML_OP_CUSTOM:
+            return ggml_vk_top_k_rows_supported(device, op);
         case GGML_OP_GATED_DELTA_NET:
             {
                 const uint32_t S_v = op->src[2]->ne[0];

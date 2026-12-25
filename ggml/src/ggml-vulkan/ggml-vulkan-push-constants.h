@@ -288,6 +288,32 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_top_k_rows_push_constants {
+    uint32_t n_kv;
+    uint32_t n_res;
+    uint32_t n_group;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t n_extra;
+    uint32_t has_score;
+    uint32_t ninf;
+
+    uint32_t ne1;
+    uint32_t n_grp1;
+    uint32_t ne2;
+
+    uint32_t nbd1;
+    uint32_t nbd2;
+    uint32_t nbd3;
+
+    uint32_t k_offset;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+};
+
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
     uint32_t ne01;

@@ -1,0 +1,157 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+// Port of ggml_compute_forward_top_k_rows_grouped / top_k_rows_grouped_kernel
+// One workgroup per group of n_group rows:
+//   - marks which rows in the group have each pick live (bitmask in data_rows_of)
+//   - compacts marked picks in ascending pick order using shared-memory prefix sum
+//   - emits block cells (I32) or per-row visibility masks (F16/F32 as raw bits),
+//     followed by each row's extra cells and -1 / -inf padding.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint n_res;
+    uint n_group;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;      // 0: pick is cell directly; else block width
+    uint n_extra;
+    uint has_score;
+    uint ninf;       // 0xFC00u (F16) or 0xFF800000u (F32)
+
+    uint ne1;        // top_k->ne[1]
+    uint n_grp1;     // ceil(ne1 / n_group)
+    uint ne2;        // top_k->ne[2]
+
+    uint nbd1;
+    uint nbd2;
+    uint nbd3;
+
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer K { int data_k[]; };
+layout(binding = 1, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly buffer B { int data_b[]; };
+layout(binding = 3, std430) readonly buffer E { int data_e[]; };
+layout(binding = 4, std430) coherent buffer R { uint data_rows_of[]; };
+layout(binding = 5, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+
+shared uint sh_scan[256];
+
+// score > -inf (matches top_k_mask.comp)
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+void emit(const uint e, const int c, const uint rows, const uint g, const uint i2, const uint i3) {
+    if (e >= n_res) {
+        return;
+    }
+    const bool valid = (c >= 0 && uint(c) < n_kv);
+#if OUT_IS_I32
+    data_d[d_offset + g * nbd1 + i2 * nbd2 + i3 * nbd3 + e] = valid ? c : -1;
+#else
+    for (uint j = 0u; j < n_group; ++j) {
+        const bool vis = valid && (((rows >> j) & 1u) != 0u);
+        data_d[d_offset + (g * n_group + j) * nbd1 + i2 * nbd2 + i3 * nbd3 + e] = OUT_TYPE(vis ? 0u : ninf);
+    }
+#endif
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ig  = gl_WorkGroupID.x;
+
+    const uint g  = ig % n_grp1;
+    const uint i2 = (ig / n_grp1) % ne2;
+    const uint i3 = ig / (n_grp1 * ne2);
+
+    const uint rows_base = ig * n_pick;
+    const uint n_blk_eff = (n_blk == 0u) ? 1u : n_blk;
+
+    // 1. Clear bitmasks for this group
+    for (uint p = tid; p < n_pick; p += BLOCK_SIZE) {
+        data_rows_of[rows_base + p] = 0u;
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+
+    // 2. Mark rows in which each pick is live
+    for (uint k = tid; k < n_group * n_top; k += BLOCK_SIZE) {
+        const uint j  = k / n_top;
+        const uint i1 = g * n_group + j;
+        if (i1 >= ne1) {
+            continue;
+        }
+        const uint row = i1 + ne1 * (i2 + ne2 * i3);
+        const int  p   = data_k[k_offset + row * n_top + (k % n_top)];
+        if (p < 0 || uint(p) >= n_pick) {
+            continue;
+        }
+        if (has_score != 0u && !is_live(data_s[s_offset + row * n_pick + uint(p)])) {
+            continue;
+        }
+        atomicOr(data_rows_of[rows_base + uint(p)], 1u << j);
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+
+    // 3. Compact marked picks in ascending pick order using Hillis-Steele inclusive scan
+    uint n_listed = 0u;
+    for (uint p0 = 0u; p0 < n_pick; p0 += BLOCK_SIZE) {
+        const uint p    = p0 + tid;
+        const uint rows = (p < n_pick) ? data_rows_of[rows_base + p] : 0u;
+
+        sh_scan[tid] = (rows != 0u) ? 1u : 0u;
+        barrier();
+
+        for (uint stride = 1u; stride < BLOCK_SIZE; stride <<= 1u) {
+            const uint val = (tid >= stride) ? sh_scan[tid - stride] : 0u;
+            barrier();
+            sh_scan[tid] += val;
+            barrier();
+        }
+
+        const uint excl  = (tid > 0u) ? sh_scan[tid - 1u] : 0u;
+        const uint total = sh_scan[BLOCK_SIZE - 1u];
+
+        if (rows != 0u) {
+            const uint e0 = (n_listed + excl) * n_blk_eff;
+            if (n_blk == 0u) {
+                emit(e0, int(p), rows, g, i2, i3);
+            } else {
+                for (uint bi = 0u; bi < n_blk; ++bi) {
+                    const int c = data_b[b_offset + p * n_blk + bi];
+                    emit(e0 + bi, c, rows, g, i2, i3);
+                }
+            }
+        }
+        n_listed += total;
+        barrier();
+    }
+
+    // 4. Emit extra cells per row, then padding (-1 / -inf)
+    const uint e_extra = n_listed * n_blk_eff;
+    if (n_extra > 0u) {
+        for (uint k = tid; k < n_group * n_extra; k += BLOCK_SIZE) {
+            const uint j  = k / n_extra;
+            const uint i1 = g * n_group + j;
+            const int  c  = (i1 < ne1) ? data_e[e_offset + (i1 + ne1 * (i2 + ne2 * i3)) * n_extra + (k % n_extra)] : -1;
+            emit(e_extra + k, c, 1u << j, g, i2, i3);
+        }
+    }
+
+    for (uint e = e_extra + n_group * n_extra + tid; e < n_res; e += BLOCK_SIZE) {
+        emit(e, -1, 0u, g, i2, i3);
+    }
+}
