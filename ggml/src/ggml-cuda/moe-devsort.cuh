@@ -30,3 +30,12 @@ void ggml_cuda_moe_build_sorted_ids(
 
 // Number of int32 elements of scratch that ggml_cuda_moe_build_sorted_ids needs.
 size_t ggml_cuda_moe_sorted_ids_scratch_size(int ne12, int n_expert_used, int ne02);
+
+// Point the skipped slots (id -1) at the zero row that follows the sorted rows.
+// ggml_cuda_moe_build_sorted_ids leaves them untouched, since a skipped slot has no
+// expert to sort into. ne_sorted is the number of sorted rows, the zero row index.
+void ggml_cuda_moe_mark_skipped_ids(
+    const void * ids, int ne12, int n_expert_used,
+    size_t ids_nb0, size_t ids_nb1,
+    int32_t * ids_from_sorted, int ne_sorted,
+    cudaStream_t stream);
