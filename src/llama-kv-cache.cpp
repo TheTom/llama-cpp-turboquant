@@ -1942,12 +1942,18 @@ bool llama_kv_cache::get_has_shift() const {
     return result;
 }
 
+// GGML_TYPE_COUNT when the cache has no layers, e.g. the non-SWA part of an iSWA cache
+// whose attention layers all use SWA
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return layers.empty() ? GGML_TYPE_COUNT : layers[0].k->type;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    if (layers.empty()) {
+        return GGML_TYPE_COUNT;
+    }
+    // an MLA cache has no V tensor: V is a view of K
+    return layers[0].v ? layers[0].v->type : layers[0].k->type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {

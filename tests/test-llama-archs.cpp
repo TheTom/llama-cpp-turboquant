@@ -329,6 +329,18 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+
+    // llama-bench reports these. An MLA cache has no V tensor, which crashed type_v().
+    // Without turbo types nothing rewrites the requested types, so each memory type reports
+    // either both of them or neither (GGML_TYPE_COUNT).
+    const ggml_type type_k = llama_get_kv_cache_type_k(lctx.get());
+    const ggml_type type_v = llama_get_kv_cache_type_v(lctx.get());
+    const bool none = type_k == GGML_TYPE_COUNT && type_v == GGML_TYPE_COUNT;
+    if (!none && (type_k != ctx_params.type_k || type_v != ctx_params.type_v)) {
+        throw std::runtime_error(std::string("unexpected KV cache types: ") +
+            (type_k == GGML_TYPE_COUNT ? "none" : ggml_type_name(type_k)) + ", " +
+            (type_v == GGML_TYPE_COUNT ? "none" : ggml_type_name(type_v)));
+    }
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
