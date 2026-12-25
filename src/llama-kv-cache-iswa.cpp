@@ -403,3 +403,12 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
 }
+
+ggml_tensor * llama_kv_cache_iswa_context::get_turbo_innerq_scale_inv() const {
+    return get_base()->get_turbo_innerq_scale_inv();
+}
+
+ggml_tensor * llama_kv_cache_iswa_context::get_turbo_innerq_scale_inv(int32_t il) const {
+    // the two caches switch to the calibrated scale independently
+    return (get_swa()->has_layer(il) ? get_swa() : get_base())->get_turbo_innerq_scale_inv(il);
+}

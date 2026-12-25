@@ -9,6 +9,10 @@
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 
+// TODO: replace with #include "llama-ext.h" in the future
+#include "../src/llama-arch.h"
+#include "../src/llama-model-saver.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -1928,6 +1932,286 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// TurboQuant InnerQ on the CPU: only CUDA/HIP calibrates, so a backend registration without devices supplies the scale
+static const float * innerq_test_scale_inv = nullptr;
+
+static const float * innerq_test_get_scale_inv() {
+    return innerq_test_scale_inv;
+}
+
+static void innerq_test_register() {
+    static ggml_backend_reg reg = {
+        /* .api_version = */ GGML_BACKEND_API_VERSION,
+        /* .iface       = */ {
+            /* .get_name         = */ [](ggml_backend_reg_t) { return "innerq-test"; },
+            /* .get_device_count = */ [](ggml_backend_reg_t) { return (size_t) 0; },
+            /* .get_device       = */ [](ggml_backend_reg_t, size_t) { return (ggml_backend_dev_t) nullptr; },
+            /* .get_proc_address = */ [](ggml_backend_reg_t, const char * name) {
+                return strcmp(name, "ggml_backend_cuda_turbo_innerq_scale_inv") == 0 ? (void *) innerq_test_get_scale_inv : nullptr;
+            },
+        },
+        /* .context     = */ nullptr,
+    };
+    static bool registered = false;
+    if (!registered) {
+        ggml_backend_register(&reg);
+        registered = true;
+    }
+}
+
+static std::pair<llama_model_ptr, llama_context_ptr> innerq_test_ctx(
+        const llm_arch arch, const size_t seed, const ggml_type type_k = GGML_TYPE_TURBO4_0) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, false);
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[] = {nullptr}; // CPU only
+    model_params.devices = devs;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 256; // two sequences
+    ctx_params.n_seq_max       = 2;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.type_k          = type_k;
+    ctx_params.type_v          = GGML_TYPE_TURBO3_0;
+
+    size_t tmp = seed;
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    return std::make_pair(std::move(model), std::move(lctx));
+}
+
+// decode tokens [p0, p1) of one sequence, return the logits of all of them
+static std::vector<float> innerq_test_decode(
+        llama_context * lctx, const std::vector<llama_token> & tokens, const uint32_t p0, const uint32_t p1, const llama_seq_id seq) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(lctx)));
+    common_batch batch(lctx);
+    for (uint32_t pos = p0; pos < p1; pos++) {
+        batch.add(tokens[pos], pos, seq, true);
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    std::vector<float> ret;
+    for (uint32_t i = 0; i < p1 - p0; i++) {
+        const float * logits_ith = llama_get_logits_ith(lctx, i);
+        ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+    }
+    return ret;
+}
+
+static std::vector<uint8_t> innerq_test_save(llama_context * lctx, const llama_seq_id seq) {
+    std::vector<uint8_t> ret(llama_state_seq_get_size(lctx, seq));
+    if (llama_state_seq_get_data(lctx, ret.data(), ret.size(), seq) != ret.size()) {
+        throw std::runtime_error("failed to save the sequence state");
+    }
+    return ret;
+}
+
+static bool innerq_test_restore(llama_context * lctx, const std::vector<uint8_t> & state, const llama_seq_id seq) {
+    try {
+        return llama_state_seq_set_data(lctx, state.data(), state.size(), seq) != 0;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+static double innerq_test_max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    GGML_ASSERT(a.size() == b.size());
+    double ret = 0.0;
+    for (size_t i = 0; i < a.size(); i++) {
+        ret = std::max(ret, (double) std::fabs(a[i] - b[i]));
+    }
+    return ret;
+}
+
+// The scale must cancel in attention for every cache of the model, and a saved state must never be read
+// with another scale than it was stored with
+static int test_turbo_innerq(const std::string & arch_filter, const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } original_logger;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.original_logger.callback, &ud.original_logger.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        // a rejected restore logs errors by design
+        const ggml_log_level level_eff = level >= ud->min_level && ud->min_level < GGML_LOG_LEVEL_ERROR ? level : GGML_LOG_LEVEL_DEBUG;
+        ud->original_logger.callback(level_eff, text, ud->original_logger.user_data);
+    }, &ud);
+
+    innerq_test_register();
+    // test_backends runs later with the caller's setting
+    const char * env_innerq = getenv("TURBO_INNERQ");
+    const std::string env_innerq_orig = env_innerq ? env_innerq : "";
+#ifdef _WIN32
+    _putenv_s("TURBO_INNERQ", "1");
+#else
+    setenv("TURBO_INNERQ", "1", 1);
+#endif
+
+    const uint32_t n_prompt = 64;
+    const uint32_t n_all    = 67;
+    const std::vector<llama_token> tokens = get_tokens(n_all, 128, seed);
+
+    const std::vector<float> scale_half(128, 0.5f);
+    std::vector<float> scale_alt(128);
+    for (size_t i = 0; i < scale_alt.size(); i++) {
+        scale_alt[i] = i % 2 == 0 ? 0.5f : 2.0f;
+    }
+    // scale_alt as another run would calibrate it (last bits differ), and one that is really another
+    std::vector<float> scale_near(128);
+    std::vector<float> scale_far(128);
+    for (size_t i = 0; i < scale_alt.size(); i++) {
+        scale_near[i] = scale_alt[i] * (i % 3 == 0 ? 1.0f + 3e-7f : i % 3 == 1 ? 1.0f - 3e-7f : 1.0f);
+        scale_far[i]  = scale_alt[i] * (i % 3 == 0 ? 1.0f + 1e-3f : 1.0f);
+    }
+
+    bool all_ok = true;
+    // LLAMA: one cache. GEMMA3: a base and a sliding window cache
+    for (const llm_arch arch : {LLM_ARCH_LLAMA, LLM_ARCH_GEMMA3}) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        auto check = [&](const char * what, const bool ok, const double val) {
+            printf("%s: %-10s InnerQ %-44s %.2e: %s\n", "test_turbo_innerq", llm_arch_name(arch), what, val,
+                ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+            all_ok = all_ok && ok;
+        };
+
+        // no scale yet
+        innerq_test_scale_inv = nullptr;
+        auto ref = innerq_test_ctx(arch, seed);
+        innerq_test_decode(ref.second.get(), tokens, 0, n_prompt, 0);
+        const std::vector<uint8_t> state_ref  = innerq_test_save(ref.second.get(), 0);
+        const std::vector<float>   logits_ref = innerq_test_decode(ref.second.get(), tokens, n_prompt, n_all, 0);
+
+        // a uniform scale changes no quantized value, so it has to cancel
+        double diff_uni = 0.0;
+        std::vector<uint8_t> state_uni;
+        std::vector<uint8_t> state_k3; // same scale, K type of another context
+        std::vector<float>   logits_uni;
+        innerq_test_scale_inv = scale_half.data();
+        {
+            auto uni = innerq_test_ctx(arch, seed);
+            innerq_test_decode(uni.second.get(), tokens, 0, n_prompt, 0);
+            state_uni  = innerq_test_save(uni.second.get(), 0);
+            logits_uni = innerq_test_decode(uni.second.get(), tokens, n_prompt, n_all, 0);
+            auto k3 = innerq_test_ctx(arch, seed, GGML_TYPE_TURBO3_0);
+            innerq_test_decode(k3.second.get(), tokens, 0, n_prompt, 0);
+            state_k3 = innerq_test_save(k3.second.get(), 0);
+            check("uniform scale is in use (state bytes added)", state_uni.size() > state_ref.size(), state_uni.size() - (double) state_ref.size());
+            diff_uni = innerq_test_max_diff(logits_uni, logits_ref);
+        }
+
+        std::vector<uint8_t> state_near;
+        std::vector<uint8_t> state_far;
+        for (const bool is_near : {true, false}) {
+            innerq_test_scale_inv = is_near ? scale_near.data() : scale_far.data();
+            auto other = innerq_test_ctx(arch, seed);
+            innerq_test_decode(other.second.get(), tokens, 0, n_prompt, 0);
+            (is_near ? state_near : state_far) = innerq_test_save(other.second.get(), 0);
+        }
+
+        innerq_test_scale_inv = scale_alt.data();
+        auto alt = innerq_test_ctx(arch, seed);
+        llama_context * lctx = alt.second.get();
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        const std::vector<uint8_t> state_alt  = innerq_test_save(lctx, 0);
+        const std::vector<float>   logits_alt = innerq_test_decode(lctx, tokens, n_prompt, n_all, 0);
+        // the random models have tiny logits: compare every error to what this scale changes
+        const double effect = innerq_test_max_diff(logits_alt, logits_ref);
+        const double tol    = 0.02*effect;
+        check("alternating scale changes the logits", effect > 0.0, effect);
+        check("uniform scale, max logit diff to no scale", diff_uni <= tol, diff_uni);
+
+        // same scale
+        llama_memory_clear(llama_get_memory(lctx), true);
+        bool ok = innerq_test_restore(lctx, state_alt, 0);
+        double diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt) : -1.0;
+        check("restore with the same scale", ok && diff <= tol, diff);
+
+        // sequence 0 holds scaled cells: an unscaled state cannot join them
+        const std::vector<uint8_t> state_seq0 = innerq_test_save(lctx, 0);
+        ok = !innerq_test_restore(lctx, state_ref, 1);
+        check("unscaled state next to scaled cells is rejected", ok, 0.0);
+        check("sequence 0 is intact after the rejection", innerq_test_save(lctx, 0) == state_seq0, 0.0);
+
+        // nor can a state with a scale that is really another one
+        ok = !innerq_test_restore(lctx, state_uni, 1) && !innerq_test_restore(lctx, state_far, 1);
+        check("states with another scale next to them are rejected", ok && innerq_test_save(lctx, 0) == state_seq0, 0.0);
+
+        // a state of another run with the same calibration (last bits differ) can: the active scale stays
+        check("scale of another run differs", state_near != state_alt, 0.0);
+        ok = innerq_test_restore(lctx, state_near, 1);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 1), logits_alt) : -1.0;
+        check("state of another run next to scaled cells", ok && diff <= tol, diff);
+        check("sequence 0 and the active scale are unchanged", innerq_test_save(lctx, 0) == state_seq0, 0.0);
+
+        // empty cache: it takes over the scale of the state
+        llama_memory_clear(llama_get_memory(lctx), true);
+        ok = innerq_test_restore(lctx, state_ref, 0);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_ref) : -1.0;
+        check("unscaled state into an empty scaled cache", ok && diff <= tol, diff);
+
+        // and returns to the calibrated scale once it is empty again
+        llama_memory_clear(llama_get_memory(lctx), true);
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
+        check("calibrated scale again after a clear", diff <= tol, diff);
+
+        // a state that fails validation after the scale check leaves the scale alone
+        llama_memory_clear(llama_get_memory(lctx), true);
+        ok = !innerq_test_restore(lctx, state_k3, 0);
+        check("state with another scale and K type is rejected", ok, 0.0);
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
+        check("calibrated scale in use after that rejection", diff <= tol, diff);
+
+        // a state with another scale: the empty cache takes it over, and drops it once it is empty again
+        llama_memory_clear(llama_get_memory(lctx), true);
+        ok = innerq_test_restore(lctx, state_uni, 0);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_uni) : -1.0;
+        check("state with another scale into an empty cache", ok && diff <= tol, diff);
+        llama_memory_clear(llama_get_memory(lctx), true);
+        innerq_test_decode(lctx, tokens, 0, n_prompt, 0);
+        diff = innerq_test_max_diff(innerq_test_decode(lctx, tokens, n_prompt, n_all, 0), logits_alt);
+        check("calibrated scale again after that state", diff <= tol, diff);
+
+        // scaled state into an empty cache that has no scale yet
+        innerq_test_scale_inv = nullptr;
+        llama_memory_clear(llama_get_memory(ref.second.get()), true);
+        ok = innerq_test_restore(ref.second.get(), state_alt, 0);
+        diff = ok ? innerq_test_max_diff(innerq_test_decode(ref.second.get(), tokens, n_prompt, n_all, 0), logits_alt) : -1.0;
+        check("scaled state into an empty unscaled cache", ok && diff <= tol, diff);
+    }
+
+    innerq_test_scale_inv = nullptr;
+#ifdef _WIN32
+    _putenv_s("TURBO_INNERQ", env_innerq_orig.c_str());
+#else
+    if (env_innerq) {
+        setenv("TURBO_INNERQ", env_innerq_orig.c_str(), 1);
+    } else {
+        unsetenv("TURBO_INNERQ");
+    }
+#endif
+    llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2053,10 +2337,12 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
+        const int res_innerq = test_turbo_innerq(arch_filter, seed, (ggml_log_level) verbosity);
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend, type_k, type_v);
+        const int res_archs = test_backends(arch_filter, seed, stdev, verbosity, target_backend, type_k, type_v);
+        return res_innerq != 0 ? res_innerq : res_archs;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

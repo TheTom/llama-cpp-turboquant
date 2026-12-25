@@ -76,29 +76,30 @@ static ggml_tensor * ggml_mul_mat_aux(
     return res;
 }
 
-// InnerQ: cross-TU shared state for CUDA per-channel equalization.
-// These are defined in ggml-cuda/turbo-innerq.cu (when CUDA is enabled).
-// When CUDA is not available, we provide stub implementations.
-#ifndef INNERQ_MAX_CHANNELS
 #define INNERQ_MAX_CHANNELS 128
-#endif
 
-#ifdef GGML_USE_CUDA
-#if defined(_WIN32) && !defined(__MINGW32__)
-#  define TURBO_IQ_IMPORT __declspec(dllimport)
-#else
-#  define TURBO_IQ_IMPORT
-#endif
-extern TURBO_IQ_IMPORT bool  g_innerq_finalized;
-extern TURBO_IQ_IMPORT float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS];
-TURBO_IQ_IMPORT bool turbo_innerq_needs_tensor_update(void);
-TURBO_IQ_IMPORT void turbo_innerq_mark_tensor_updated(void);
-#else
-[[maybe_unused]] static bool  g_innerq_finalized = false;
-[[maybe_unused]] static float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS] = {};
-[[maybe_unused]] static bool turbo_innerq_needs_tensor_update(void) { return false; }
-[[maybe_unused]] static void turbo_innerq_mark_tensor_updated(void) {}
-#endif
+// Two runs with the same model and settings calibrate scales that differ in the last bits
+// (1.6e-07 relative seen on 2 HIP devices: the kernel adds the squares in no fixed order).
+// Cells stored with one and read with the other are off by that factor, far below the error of
+// the finest turbo type (about 1e-02), so such scales count as the same one.
+// Another strength or calibration text differs by 1e-02 or more.
+#define INNERQ_SAME_SCALE_REL 1e-5f
+
+static bool turbo_innerq_same_scale(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (!(std::fabs(a[i] - b[i]) <= INNERQ_SAME_SCALE_REL * std::fabs(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// set in the layer count of a saved stream when its cells are stored with an InnerQ scale; the scale_inv follows.
+// A reader without InnerQ support rejects such a state as a layer count mismatch
+#define LLAMA_STATE_KV_INNERQ_FLAG 0x80000000u
 
 //
 // llama_kv_cache
@@ -280,8 +281,47 @@ llama_kv_cache::llama_kv_cache(
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
-    // TurboQuant: InnerQ scale_inv copy per KV device context (see turbo_innerq_copies)
-    std::map<ggml_context *, ggml_tensor *> turbo_innerq_by_ctx;
+    // InnerQ scale_inv copy per KV device. It has its own buffer: clear() can run while a graph still reads the scale
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *> turbo_innerq_by_buft;
+    auto innerq_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_tensor * {
+        auto it = turbo_innerq_by_buft.find(buft);
+        if (it != turbo_innerq_by_buft.end()) {
+            return it->second;
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create ggml context for turbo InnerQ tensors");
+        }
+
+        ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
+        ggml_format_name(t, "turbo_innerq_scale_inv_%zu", turbo_innerq_copies.size());
+
+        ggml_backend_buffer_t buf = nullptr;
+        if (model.no_alloc()) {
+            buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
+            t->buffer = buf;
+        } else {
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        }
+        if (!buf) {
+            throw std::runtime_error("failed to allocate buffer for turbo InnerQ tensors");
+        }
+        if (!model.no_alloc()) {
+            const std::vector<float> ones(INNERQ_MAX_CHANNELS, 1.0f);
+            ggml_backend_tensor_set(t, ones.data(), 0, ggml_nbytes(t));
+        }
+
+        turbo_innerq_ctxs_bufs.emplace_back(std::move(ctx), buf);
+        turbo_innerq_copies.push_back(t);
+        turbo_innerq_by_buft[buft] = t;
+        return t;
+    };
 
     // create a context for each buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -685,31 +725,15 @@ llama_kv_cache::llama_kv_cache(
             ggml_format_name(turbo_rotation, "turbo_rotation");  // R^T
             turbo_rotation_inv = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
             ggml_format_name(turbo_rotation_inv, "turbo_rotation_inv");  // R
-
-            // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
-            turbo_innerq_scale_inv = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
-            ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
-            turbo_innerq_by_ctx[turbo_ctx] = turbo_innerq_scale_inv;
-            turbo_innerq_copies.push_back(turbo_innerq_scale_inv);
         }
 
-        // one InnerQ scale_inv per KV device context, so TURBO_WHT stays on the layer's device
-        if (turbo_innerq_scale_inv != nullptr) {
-            ggml_context * turbo_ctx = ctx;
-            if (kv_stream_buft != nullptr && buft == kv_stream_buft) {
-                turbo_ctx = ctx_for_buft(ggml_backend_dev_buffer_type(kv_stream_dev));
-                if (!turbo_ctx) {
-                    throw std::runtime_error("failed to create ggml context for turbo InnerQ tensors");
-                }
+        // one InnerQ scale_inv per KV device, so TURBO_WHT stays on the layer's device
+        if (turbo_rotation != nullptr) {
+            const bool is_stream = kv_stream_buft != nullptr && buft == kv_stream_buft;
+            layers.back().turbo_innerq_scale_inv = innerq_for_buft(is_stream ? ggml_backend_dev_buffer_type(kv_stream_dev) : buft);
+            if (turbo_innerq_scale_inv == nullptr) {
+                turbo_innerq_scale_inv = layers.back().turbo_innerq_scale_inv;
             }
-            auto it = turbo_innerq_by_ctx.find(turbo_ctx);
-            if (it == turbo_innerq_by_ctx.end()) {
-                ggml_tensor * t = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
-                ggml_format_name(t, "turbo_innerq_scale_inv_%zu", turbo_innerq_copies.size());
-                turbo_innerq_copies.push_back(t);
-                it = turbo_innerq_by_ctx.emplace(turbo_ctx, t).first;
-            }
-            layers.back().turbo_innerq_scale_inv = it->second;
         }
     }
 
@@ -756,17 +780,6 @@ llama_kv_cache::llama_kv_cache(
             // ggml_mul_mat(A,x) computes A@x for row-major stored A (verified by test)
             ggml_backend_tensor_set(turbo_rotation, TURBO_ROTATION_R, 0, 128 * 128 * sizeof(float));
             ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));
-
-            // Initialize InnerQ scale_inv to all 1.0 (identity scaling)
-            {
-                float ones[INNERQ_MAX_CHANNELS];
-                for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
-                for (ggml_tensor * t : turbo_innerq_copies) {
-                    if (t->buffer != nullptr) {
-                        ggml_backend_tensor_set(t, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-                    }
-                }
-            }
 
             LLAMA_LOG_INFO("%s: TurboQuant rotation matrices initialized (128x128)\n", __func__);
         }
@@ -913,6 +926,9 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    const char * TURBO_INNERQ = getenv("TURBO_INNERQ");
+    turbo_innerq = turbo_innerq_scale_inv != nullptr && TURBO_INNERQ && atoi(TURBO_INNERQ) > 0;
+
     init_rotation(name_tag);
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
@@ -983,17 +999,6 @@ void llama_kv_cache::clear(bool data) {
             #include "turbo-rotation-data.h"
             ggml_backend_tensor_set(turbo_rotation, TURBO_ROTATION_R, 0, 128 * 128 * sizeof(float));
             ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));
-
-            // Re-initialize InnerQ scale_inv to all 1.0
-            {
-                float ones[INNERQ_MAX_CHANNELS];
-                for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
-                for (ggml_tensor * t : turbo_innerq_copies) {
-                    if (t->buffer != nullptr) {
-                        ggml_backend_tensor_set(t, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-                    }
-                }
-            }
         }
     }
 }
@@ -2283,6 +2288,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         n_embd_head = k_cur->ne[0];  // now 128-aligned
     }
 
+    if (turbo_innerq && k_is_turbo) {
+        // InnerQ: K*s, the Q side gets 1/s in TURBO_WHT
+        k_cur = ggml_div(ctx, k_cur, get_turbo_innerq_scale_inv(il));
+    }
+
     int64_t n_embd_gqa = n_embd_head * n_head;
 
     // we can merge dims 0 and 1
@@ -2334,6 +2344,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         const int64_t pad_amount = ((n_embd_head + 127) / 128) * 128 - n_embd_head;
         v_cur = ggml_pad(ctx, v_cur, pad_amount, 0, 0, 0);
         n_embd_head = v_cur->ne[0];  // now 128-aligned
+    }
+
+    if (turbo_innerq && v_is_turbo) {
+        // InnerQ: V*s, the attention output gets 1/s in TURBO_WHT
+        v_cur = ggml_div(ctx, v_cur, get_turbo_innerq_scale_inv(il));
     }
 
     int64_t n_embd_gqa = n_embd_head * n_head;
@@ -3265,12 +3280,15 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
-    const uint32_t n_layer = layers.size();
+    const uint32_t n_layer = layers.size() | (turbo_innerq_updated ? LLAMA_STATE_KV_INNERQ_FLAG : 0);
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+    if (turbo_innerq_updated) {
+        io.write(turbo_innerq_active.data(), INNERQ_MAX_CHANNELS * sizeof(float));
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -3579,6 +3597,34 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
 
+    const bool innerq_saved = n_layer & LLAMA_STATE_KV_INNERQ_FLAG;
+    n_layer &= ~LLAMA_STATE_KV_INNERQ_FLAG;
+    std::vector<float> innerq_scale_inv;
+    if (innerq_saved) {
+        innerq_scale_inv.resize(INNERQ_MAX_CHANNELS);
+        io.read(innerq_scale_inv.data(), INNERQ_MAX_CHANNELS * sizeof(float));
+    }
+    for (const float s : innerq_scale_inv) {
+        if (!std::isfinite(s) || s <= 0.0f) {
+            LLAMA_LOG_ERROR("%s: invalid InnerQ scale in the state\n", __func__);
+            return false;
+        }
+    }
+    // the saved cells only match a cache that stores with the same InnerQ scale
+    const bool innerq_differs = innerq_saved != turbo_innerq_updated || (innerq_saved && !turbo_innerq_same_scale(innerq_scale_inv, turbo_innerq_active));
+    if (innerq_differs) {
+        size_t n_used = 0;
+        for (const auto & c : v_cells) {
+            n_used += c.get_used();
+        }
+        // state_read_meta has allocated the cells of this state. Without others, take over the saved scale.
+        // Without TURBO_INNERQ new cells would be stored unscaled
+        if (n_used != cell_count || (innerq_saved && !turbo_innerq)) {
+            LLAMA_LOG_ERROR("%s: the state was saved with another InnerQ scale\n", __func__);
+            return false;
+        }
+    }
+
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
         return false;
@@ -3715,6 +3761,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         }
+    }
+
+    // only now: a rejected state must not change the scale
+    if (innerq_differs) {
+        set_turbo_innerq(innerq_saved ? innerq_scale_inv.data() : nullptr);
     }
 
     return true;
@@ -3890,24 +3941,12 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    // before apply_ubatch: the scale can only change while the cache is empty
+    kv->update_turbo_innerq();
+
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
-
-    // InnerQ: check if CUDA calibration finalized and tensor needs update
-    if (kv->get_turbo_innerq_scale_inv() != nullptr && turbo_innerq_needs_tensor_update()) {
-        bool updated = false;
-        for (ggml_tensor * t : kv->get_turbo_innerq_copies()) {
-            if (t->buffer != nullptr) {
-                ggml_backend_tensor_set(t, g_innerq_scale_inv_host, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-                updated = true;
-            }
-        }
-        if (updated) {
-            turbo_innerq_mark_tensor_updated();
-            LLAMA_LOG_INFO("%s: InnerQ scale_inv tensor updated (%zu device copies)\n", __func__, kv->get_turbo_innerq_copies().size());
-        }
-    }
 
     return true;
 }
@@ -3990,6 +4029,56 @@ ggml_tensor * llama_kv_cache_context::get_turbo_innerq_scale_inv(int32_t il) con
     return kv->get_turbo_innerq_scale_inv(il);
 }
 
+void llama_kv_cache::update_turbo_innerq() {
+    if (!turbo_innerq) {
+        return;
+    }
+    // cells written with another scale would not match the new one
+    for (const auto & cells : v_cells) {
+        if (cells.get_used() > 0) {
+            return;
+        }
+    }
+
+    // only the CUDA/HIP backend calibrates
+    const float * scale_inv = nullptr;
+    for (size_t i = 0; i < ggml_backend_reg_count() && scale_inv == nullptr; ++i) {
+        using get_scale_inv_fn_t = const float * (*)();
+        auto * get_scale_inv_fn = (get_scale_inv_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_turbo_innerq_scale_inv");
+        if (get_scale_inv_fn) {
+            scale_inv = get_scale_inv_fn();
+        }
+    }
+    // an empty cache also drops a scale it took over from a restored state
+    const bool same = scale_inv == nullptr ? !turbo_innerq_updated :
+        turbo_innerq_updated && std::equal(turbo_innerq_active.begin(), turbo_innerq_active.end(), scale_inv);
+    if (same) {
+        return;
+    }
+
+    set_turbo_innerq(scale_inv);
+    LLAMA_LOG_DEBUG("%s: InnerQ scale_inv tensor updated\n", __func__);
+}
+
+void llama_kv_cache::set_turbo_innerq(const float * scale_inv) {
+    if (scale_inv != nullptr) {
+        turbo_innerq_active.assign(scale_inv, scale_inv + INNERQ_MAX_CHANNELS);
+    } else {
+        turbo_innerq_active.clear();
+    }
+    const std::vector<float> ones(INNERQ_MAX_CHANNELS, 1.0f);
+    for (ggml_tensor * t : turbo_innerq_copies) {
+        if (t->buffer != nullptr) {
+            ggml_backend_tensor_set(t, scale_inv != nullptr ? scale_inv : ones.data(), 0, INNERQ_MAX_CHANNELS * sizeof(float));
+        }
+    }
+    turbo_innerq_updated = scale_inv != nullptr;
+}
+
+bool llama_kv_cache_context::has_layer(int32_t il) const {
+    return kv->has_layer(il);
+}
+
 ggml_tensor * llama_kv_cache::get_turbo_innerq_scale_inv(int32_t il) const {
     const auto it = map_layer_ids.find(il);
     if (it != map_layer_ids.end() && layers[it->second].turbo_innerq_scale_inv != nullptr) {
@@ -3997,6 +4086,7 @@ ggml_tensor * llama_kv_cache::get_turbo_innerq_scale_inv(int32_t il) const {
     }
     return turbo_innerq_scale_inv;
 }
+
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
 }
