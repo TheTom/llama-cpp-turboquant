@@ -138,6 +138,9 @@ public:
     const llama_kv_cache_iswa_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    ggml_tensor * get_turbo_innerq_scale_inv() const override;
+    ggml_tensor * get_turbo_innerq_scale_inv(int32_t il) const override;
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;

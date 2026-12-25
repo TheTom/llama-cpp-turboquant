@@ -110,8 +110,8 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     // F16 KQ buffer halves SLM -- turbo_V_div=8 (nthreads_V=2) fits for all D.
     constexpr int turbo_V_div = 8;
 #else
-    // Float KQ buffer: D>256 needs turbo_V_div=4 (nthreads_V=4) to stay under 128KB SLM.
-    constexpr int turbo_V_div = (D > 256) ? 4 : 8;
+    // Float KQ buffer: D>=256 needs turbo_V_div=4 (nthreads_V=4) to stay under 128KB SLM.
+    constexpr int turbo_V_div = (D >= 256) ? 4 : 8;
 #endif
     constexpr int nthreads_V  = V_is_unquantized
                               ? (V_is_turbo ? (nthreads_V_q / turbo_V_div < 1 ? 1 : nthreads_V_q / turbo_V_div) : 128 / cpy_nb)

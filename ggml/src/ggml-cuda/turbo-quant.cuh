@@ -166,16 +166,14 @@ static __device__ __forceinline__ void turbo_rotate_forward_64(float * x) {
 // Equalizes K channel variances before WHT rotation to reduce quantization error.
 // Enabled via TURBO_INNERQ=N env var (N = calibration token count).
 // Math: <Q/s, s*K> = <Q, K> preserves dot products.
+// Only the calibration is here: llama_kv_cache applies s and 1/s in the graph.
 // INNERQ_MAX_CHANNELS is defined in turbo-innerq.cuh
 
-static __device__ float d_innerq_scale[INNERQ_MAX_CHANNELS];
-static __device__ float d_innerq_scale_inv[INNERQ_MAX_CHANNELS];
 static __device__ float d_innerq_sq_accum[INNERQ_MAX_CHANNELS];
 static __device__ int   d_innerq_count;
-static __device__ int   d_innerq_active;       // 0 = scales are identity, 1 = scales applied
 static __device__ int   d_innerq_calibrating;  // 1 = accumulating K² stats
 
-static int  innerq_enabled       = 0;  // host: 0=off, 1=calibrating, 2=active
+static int  innerq_enabled       = 0;  // host: 0=off, 1=calibrating, 2=final
 static int  innerq_target_tokens = 0;
 static float innerq_strength     = 0.5f;
 static bool  innerq_initialized  = false;
@@ -202,14 +200,13 @@ static void turbo_innerq_init(void) {
     int zero = 0, one = 1;
     CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_sq_accum, zeros, sizeof(zeros)));
     CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_count, &zero, sizeof(int)));
-    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_active, &zero, sizeof(int)));
     CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &one, sizeof(int)));
 
     GGML_LOG_INFO("%s: InnerQ calibration started (target=%d tokens, strength=%.2f)\n",
                    __func__, innerq_target_tokens, innerq_strength);
 }
 
-// Host: finalize calibration — compute scales, upload, activate
+// Host: finalize calibration - compute and publish the scales
 static void turbo_innerq_finalize(int group_size) {
     // Read accumulators from device
     float sq_accum[INNERQ_MAX_CHANNELS];
@@ -236,14 +233,12 @@ static void turbo_innerq_finalize(int group_size) {
     mean_rms /= (float)group_size;
 
     // Compute scale[i] = (mean_rms / channel_rms[i])^strength, clamp to [0.5, 2.0]
-    float scale[INNERQ_MAX_CHANNELS];
     float scale_inv[INNERQ_MAX_CHANNELS];
     for (int i = 0; i < group_size; i++) {
         float ratio = (rms[i] > 1e-10f) ? (mean_rms / rms[i]) : 1.0f;
         float s = powf(ratio, innerq_strength);
         if (s < 0.5f) s = 0.5f;
         if (s > 2.0f) s = 2.0f;
-        scale[i] = s;
         scale_inv[i] = 1.0f / s;
         if (ratio > max_ratio) max_ratio = ratio;
         if (ratio < min_ratio) min_ratio = ratio;
@@ -259,17 +254,13 @@ static void turbo_innerq_finalize(int group_size) {
         return;
     }
 
-    // Stop calibrating, upload scales, activate
-    int zero = 0, one = 1;
+    // Stop calibrating
+    int zero = 0;
     CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &zero, sizeof(int)));
-    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_scale, scale, group_size * sizeof(float)));
-    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_scale_inv, scale_inv, group_size * sizeof(float)));
-    CUDA_CHECK(cudaDeviceSynchronize());  // ensure scales are visible before activating
-    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_active, &one, sizeof(int)));
 
-    innerq_enabled = 2;  // active
+    innerq_enabled = 2;  // final
 
-    // Publish scale_inv to shared host state for cross-TU tensor update
+    // Publish scale_inv, each KV cache starts to use it when it is empty
     turbo_innerq_publish(scale_inv, group_size);
 
     GGML_LOG_INFO("%s: InnerQ finalized (%d tokens, max_ratio=%.3f, min_ratio=%.3f)\n",
@@ -309,11 +300,6 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00) {
             turbo_innerq_finalize(group_size);
         }
     }
-}
-
-// Host: check if InnerQ is currently active (finalized)
-static bool turbo_innerq_is_active(void) {
-    return innerq_enabled == 2;
 }
 
 // ---- 4-bit centroids (Lloyd-Max for N(0, 1/128)) ----

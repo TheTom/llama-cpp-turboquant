@@ -71,6 +71,7 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
+#include "ggml-cuda/turbo-innerq.cuh"
 #include "ggml-cuda/turbo-wht.cuh"
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/chain.cuh"
@@ -3711,15 +3712,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     static const bool moe_host_route = (getenv("GGML_MOE_HOST_ROUTE") != nullptr);
     // the number of slots that have a sorted row, the skipped slots (id -1) take the zero row after them
     int64_t ne_sorted = 0;
-    if (!moe_host_route) {
+    if (!moe_host_route && ne02 <= GGML_CUDA_MOE_DEVSORT_MAX_EXPERTS) {
         ggml_cuda_pool_alloc<int32_t> tpe_dev(ctx.pool(), ne02);
-        ggml_cuda_pool_alloc<int32_t> off_dev(ctx.pool(), ne02);
-        ggml_cuda_pool_alloc<int32_t> fill_dev(ctx.pool(), ne02);
+        ggml_cuda_pool_alloc<int32_t> scratch_dev(ctx.pool(),
+            ggml_cuda_moe_sorted_ids_scratch_size((int)ne12, (int)n_expert_used, (int)ne02));
         ggml_cuda_moe_build_sorted_ids(
             ids->data, (int)ne12, (int)n_expert_used, (int)ne02, (int)ne11,
             ids->nb[0], ids->nb[1],
             ids_buf_dev.ptr, ids_buf_dev.ptr + ne_get_rows,
-            tpe_dev.ptr, off_dev.ptr, fill_dev.ptr, stream);
+            tpe_dev.ptr, scratch_dev.ptr, stream);
         // Only tokens_per_expert (ne02 ints) needs to reach the host, for GEMM sizing.
         CUDA_CHECK(cudaMemcpyAsync(tokens_per_expert.data(), tpe_dev.ptr, ne02*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -6713,6 +6714,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_backend_cuda_phase_arena_buffer_type(
                 static_cast<ggml_backend_cuda_phase_arena_t>(arena));
         };
+    }
+    if (strcmp(name, "ggml_backend_cuda_turbo_innerq_scale_inv") == 0) {
+        return (void *) turbo_innerq_get_scale_inv;
     }
     if (strcmp(name, "ggml_backend_cuda_graph_reset") == 0) {
         return (void *) ggml_backend_cuda_graph_reset;

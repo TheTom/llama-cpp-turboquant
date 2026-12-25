@@ -318,10 +318,6 @@ static __global__ void k_set_rows_turbo3(
         if (j == 0) atomicAdd(&d_innerq_count, 1);
     }
 
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
     __syncthreads();
 
     // ---- Step 2: Parallel L2 norm ----
@@ -707,10 +703,6 @@ static __global__ void k_set_rows_turbo2(
         if (j == 0) atomicAdd(&d_innerq_count, 1);
     }
 
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
     __syncthreads();
 
     // ---- Step 2: Parallel L2 norm ----
@@ -1063,10 +1055,6 @@ static __global__ void k_set_rows_turbo4(
         if (j == 0) atomicAdd(&d_innerq_count, 1);
     }
 
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
     __syncthreads();
 
     // ---- Step 2: Parallel L2 norm ----
@@ -1272,10 +1260,6 @@ static __global__ void k_set_rows_turbo6(
         if (j == 0) atomicAdd(&d_innerq_count, 1);
     }
 
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
     __syncthreads();
 
     // ---- Step 2: Parallel L2 norm ----
@@ -1450,10 +1434,6 @@ static __global__ void k_set_rows_turbo5(
         if (j == 0) atomicAdd(&d_innerq_count, 1);
     }
 
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
     __syncthreads();
 
     // ---- Step 2: Parallel L2 norm ----

@@ -307,6 +307,32 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
+# test-moe-devsort calls the MoE routing of the CUDA/HIP backend, which is not part of the ggml API
+if ((GGML_CUDA OR GGML_HIP) AND NOT GGML_BACKEND_DL AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    llama_build_and_test(test-moe-devsort.cpp)
+    if (GGML_HIP)
+        if (DEFINED ENV{ROCM_PATH})
+            set(TEST_MOE_DEVSORT_ROCM $ENV{ROCM_PATH})
+        elseif (EXISTS /opt/rocm)
+            set(TEST_MOE_DEVSORT_ROCM /opt/rocm)
+        else()
+            set(TEST_MOE_DEVSORT_ROCM /usr)
+        endif()
+        find_package(hip REQUIRED HINTS ${TEST_MOE_DEVSORT_ROCM})
+        target_link_libraries(test-moe-devsort PRIVATE ggml-hip hip::host)
+        target_compile_definitions(test-moe-devsort PRIVATE TEST_MOE_DEVSORT_HIP)
+    else()
+        find_package(CUDAToolkit REQUIRED)
+        if (GGML_STATIC)
+            target_link_libraries(test-moe-devsort PRIVATE ggml-cuda CUDA::cudart_static)
+        else()
+            target_link_libraries(test-moe-devsort PRIVATE ggml-cuda CUDA::cudart)
+        endif()
+    endif()
+    # 77: no device
+    set_tests_properties(test-moe-devsort PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")

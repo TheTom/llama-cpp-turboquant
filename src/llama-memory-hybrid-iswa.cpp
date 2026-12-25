@@ -308,3 +308,11 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
 }
+
+ggml_tensor * llama_memory_hybrid_iswa_context::get_turbo_innerq_scale_inv() const {
+    return ctx_attn ? ctx_attn->get_turbo_innerq_scale_inv() : nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_iswa_context::get_turbo_innerq_scale_inv(int32_t il) const {
+    return ctx_attn ? ctx_attn->get_turbo_innerq_scale_inv(il) : nullptr;
+}
