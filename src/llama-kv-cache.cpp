@@ -850,12 +850,12 @@ llama_kv_cache::llama_kv_cache(
                 hparams.n_embd_head_v() % 64 == 0;
         }
 
-        // always create Hadamard rotation tensors for lightning indexer keys:
-        // this is a functional requirement for the model, not optional tuning, so
-        // it overrides the default-off policy (still respects the hard
-        // LLAMA_ATTN_ROT_DISABLE lock-out).
-        if (!attn_rot_disable && (model.lid_k_hdmd() || model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4) &&
-            hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+        // Lightning indexers multiply their queries and keys by this matrix directly.
+        // The model requires the full indexer head width even when optional KV
+        // rotation is disabled or a smaller tile is selected for the main cache.
+        const bool lid_k_hdmd = model.lid_k_hdmd() && n_embd_head_k_all > 0 &&
+            hparams.n_embd_head_k_full == hparams.indexer_head_size;
+        if (lid_k_hdmd) {
             attn_rot_k = true;
         }
 
@@ -868,7 +868,7 @@ llama_kv_cache::llama_kv_cache(
             const char * env_k_nrot = getenv("LLAMA_ATTN_ROT_K_NROT");
             int nrot = env_k_nrot ? atoi(env_k_nrot) : 64;
 
-            if (nrot <= 0) {
+            if (lid_k_hdmd || nrot <= 0) {
                 nrot = 64;
                 while (n_embd_head_k_all % (2*nrot) == 0) {
                     nrot *= 2;
