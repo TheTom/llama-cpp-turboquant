@@ -25,6 +25,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -61,6 +62,9 @@ struct moe_cache_lru {
     int32_t head[n_class];
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
+    std::vector<uint64_t> prefetched_gen; // [n_slots] step_gen when speculatively filled, 0 otherwise
+    std::vector<uint64_t> pref_protect;   // [n_slots] protects slots filled during current prefetch_plan()
+    uint64_t pref_protect_gen = 0;
     int32_t n_filled = 0;         // slots that hold an expert
 
     std::vector<float>   crf;      // [n_layer*n_expert]
@@ -93,6 +97,9 @@ struct moe_cache_lru {
         head[0] = 0;
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
+        prefetched_gen.assign(n_slots, 0);
+        pref_protect.assign(n_slots, 0);
+        pref_protect_gen = 0;
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
@@ -124,6 +131,34 @@ struct moe_cache_lru {
             head[c] = s;
         }
         tail[c] = s;
+        list_of[s] = c;
+    }
+
+    // move slot s to the least recently used end of list c (for speculative prefetches)
+    void move_to_head(int32_t s, int c) {
+        const int from = list_of[s];
+        if (from == c && s == head[from]) {
+            return;
+        }
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+
+        prev[s] = -1;
+        next[s] = head[c];
+        if (head[c] >= 0) {
+            prev[head[c]] = s;
+        } else {
+            tail[c] = s;
+        }
+        head[c] = s;
         list_of[s] = c;
     }
 
@@ -194,6 +229,42 @@ struct moe_cache_lru {
         return res;
     }
 
+    // choose a cold victim for speculative prefetch into next_il without touching cur_il's active slots,
+    // next_il's already-cached slots, pending prefetches from cur_step, or hot classes (>= 2)
+    int32_t victim_for_prefetch(int32_t cur_il, int32_t next_il, uint64_t cur_step, int max_evict_class = 1) const {
+        int32_t res = -1;
+        double res_score = -1.0;
+        const int c_lim = std::min(max_evict_class, n_class - 1);
+        for (int c = 0; c <= c_lim; ++c) {
+            for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (is_selected(cur_il, key)) {
+                    continue;
+                }
+                if (pref_protect[s] == pref_protect_gen) {
+                    continue;
+                }
+                if (cur_step != 0 && prefetched_gen[s] == cur_step) {
+                    continue;
+                }
+                if (key >= 0 && key_layer(key) == next_il) {
+                    continue;
+                }
+                if (key < 0) {
+                    return s; // unused slot
+                }
+                const int64_t age   = clock[key_layer(key)] - last_use[key];
+                const double  score = std::ldexp((double) age, -c);
+                if (score > res_score) {
+                    res       = s;
+                    res_score = score;
+                }
+                break; // only inspect the LRU candidate per class
+            }
+        }
+        return res;
+    }
+
     struct fill {
         int32_t expert;
         int32_t slot;
@@ -205,10 +276,11 @@ struct moe_cache_lru {
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, size_t & n_prefetch_hit) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
+        n_prefetch_hit = 0;
 
         if (++seen_gen == 0) {
             std::fill(seen.begin(), seen.end(), 0);
@@ -234,7 +306,12 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             use(il, key);
             if (slots[e] < n_slots) {
-                move(slots[e], class_of(key));
+                const int32_t s = slots[e];
+                if (prefetched_gen[s] != 0) {
+                    n_prefetch_hit++;
+                    prefetched_gen[s] = 0;
+                }
+                move(s, class_of(key));
                 n_hit++;
             } else {
                 misses.push_back(e);
@@ -297,12 +374,45 @@ struct moe_cache_lru {
             }
             const int32_t key = make_key(il, e);
             key_of[s] = key;
+            prefetched_gen[s] = 0;
             slots[e]  = s;
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
         return true;
+    }
+
+    void prefetch_plan(int32_t cur_il, int32_t next_il, uint64_t cur_step, const std::vector<int32_t> & candidates, std::vector<fill> & pref_fills) {
+        pref_fills.clear();
+        if (++pref_protect_gen == 0) {
+            std::fill(pref_protect.begin(), pref_protect.end(), 0);
+            pref_protect_gen = 1;
+        }
+        int32_t * next_slots = slot_map[next_il];
+        for (int32_t e : candidates) {
+            if (e < 0 || e >= n_expert || next_slots[e] < n_slots) {
+                continue;
+            }
+            const int32_t s = victim_for_prefetch(cur_il, next_il, cur_step);
+            if (s < 0) {
+                break;
+            }
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+            } else {
+                n_filled++;
+            }
+            key_of[s]         = make_key(next_il, e);
+            next_slots[e]     = s;
+            prefetched_gen[s] = cur_step;
+            pref_protect[s]   = pref_protect_gen;
+            move_to_head(s, 0); // low priority until actually hit
+            pref_fills.push_back({ e, s });
+        }
+        std::sort(pref_fills.begin(), pref_fills.end(), [](const fill & a, const fill & b) {
+            return a.expert < b.expert;
+        });
     }
 };
 
@@ -743,8 +853,16 @@ struct llama_moe_cache::impl {
         moe_cache_lru lru;
     };
 
+    static constexpr int32_t PREF_TOP_T = 16;
+    struct trans_entry {
+        int32_t next_e = -1;
+        float   score  = 0.0f;
+    };
+
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        int32_t prev_il = -1;               // previous cached layer in the same group
+        int32_t next_il = -1;               // next cached layer in the same group
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -753,6 +871,9 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        std::vector<int32_t> last_uniq;
+        uint64_t last_step = 0;
+        std::vector<std::array<trans_entry, PREF_TOP_T>> trans;
     };
 
     struct binding {
@@ -776,6 +897,28 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+
+    // cross-layer transition prefetch config & telemetry
+    int32_t  prefetch_k      = 0;    // LLAMA_MOE_PREFETCH (0 = disabled)
+    float    prefetch_thresh = 1.5f; // LLAMA_MOE_PREFETCH_THRESH
+    int32_t  prefetch_mode   = 0;    // 1 = vram, 2 = host, 3 = both (LLAMA_MOE_PREFETCH_MODE)
+    uint64_t step_gen        = 0;
+    size_t   stats_pref_issued = 0;
+    size_t   stats_pref_hits   = 0;
+    size_t   stats_pref_bytes  = 0;
+    size_t   stats_pref_host   = 0;
+    std::vector<moe_cache_lru::fill> pref_fills;
+    std::vector<float>   pref_scores;
+    std::vector<int32_t> pref_touched;
+    std::vector<int32_t> pref_cands;
+#ifdef _WIN32
+    struct win32_mem_range {
+        PVOID  VirtualAddress;
+        SIZE_T NumberOfBytes;
+    };
+    using prefetch_vm_fn_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, win32_mem_range *, ULONG);
+    prefetch_vm_fn_t fn_prefetch_vm = nullptr;
+#endif
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1182,6 +1325,55 @@ struct llama_moe_cache::impl {
                 model.pin_mapped_weights(reg, experts);
             }
         }
+
+        // configure cross-layer transition expert prefetch
+        if (const char * env_pf = getenv("LLAMA_MOE_PREFETCH"); env_pf != nullptr && *env_pf != '\0') {
+            prefetch_k = std::max(0, atoi(env_pf));
+        }
+        if (const char * env_th = getenv("LLAMA_MOE_PREFETCH_THRESH"); env_th != nullptr && *env_th != '\0') {
+            prefetch_thresh = std::max(0.1f, (float) atof(env_th));
+        }
+        if (prefetch_k > 0) {
+            prefetch_mode = 1; // default: vram
+            if (const char * env_mode = getenv("LLAMA_MOE_PREFETCH_MODE"); env_mode != nullptr && *env_mode != '\0') {
+                if (strcmp(env_mode, "host") == 0) {
+                    prefetch_mode = 2;
+                } else if (strcmp(env_mode, "both") == 0) {
+                    prefetch_mode = 3;
+                } else {
+                    prefetch_mode = 1;
+                }
+            }
+#ifdef _WIN32
+            if (prefetch_mode == 2 || prefetch_mode == 3) {
+                fn_prefetch_vm = (prefetch_vm_fn_t) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+            }
+#endif
+            for (const group & g : groups) {
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                const int32_t n_expert = g.ref[0]->ne[2];
+                for (size_t idx = 0; idx < g.layers.size(); ++idx) {
+                    const int32_t il = g.layers[idx];
+                    if (idx > 0) {
+                        layers[il].prev_il = g.layers[idx - 1];
+                    }
+                    if (idx + 1 < g.layers.size()) {
+                        layers[il].next_il = g.layers[idx + 1];
+                    }
+                    if (n_expert <= 2048 && layers[il].next_il >= 0) {
+                        layers[il].trans.resize(n_expert);
+                    }
+                }
+                if (n_expert <= 2048 && (size_t) n_expert > pref_scores.size()) {
+                    pref_scores.resize(n_expert, 0.0f);
+                }
+            }
+            const char * mode_str = prefetch_mode == 2 ? "host" : (prefetch_mode == 3 ? "both" : "vram");
+            LLAMA_LOG_INFO("%s: cross-layer expert prefetch enabled: k = %d, thresh = %.2f, mode = %s\n",
+                __func__, prefetch_k, prefetch_thresh, mode_str);
+        }
     }
 
     // the device that caches layer il
@@ -1373,9 +1565,14 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        size_t n_pref_hit = 0;
+        if (l.prev_il < 0) {
+            step_gen++;
+        }
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, n_pref_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+        stats_pref_hits += n_pref_hit;
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -1432,6 +1629,150 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
+        // cross-layer transition prediction & speculative prefetch for decode batches
+        if (prefetch_k > 0 && n_tokens <= 8) {
+            // 1. Online transition update: prev_il -> il
+            if (l.prev_il >= 0 && layers[l.prev_il].last_step == step_gen && !layers[l.prev_il].trans.empty()) {
+                layer & pl = layers[l.prev_il];
+                for (int32_t pe : pl.last_uniq) {
+                    auto & row = pl.trans[pe];
+                    for (auto & te : row) {
+                        if (te.next_e >= 0) {
+                            te.score *= 0.96f;
+                        }
+                    }
+                    for (int32_t ce : g.lru.uniq) {
+                        int32_t found = -1;
+                        int32_t empty_i = -1;
+                        int32_t min_i = 0;
+                        float   min_s = row[0].score;
+                        for (int32_t ti = 0; ti < PREF_TOP_T; ++ti) {
+                            if (row[ti].next_e == ce) {
+                                found = ti;
+                                break;
+                            }
+                            if (row[ti].next_e < 0 && empty_i < 0) {
+                                empty_i = ti;
+                            }
+                            if (row[ti].score < min_s) {
+                                min_s = row[ti].score;
+                                min_i = ti;
+                            }
+                        }
+                        if (found >= 0) {
+                            row[found].score += 1.0f;
+                        } else if (empty_i >= 0) {
+                            row[empty_i] = { ce, 1.0f };
+                        } else if (min_s < 1.0f) {
+                            row[min_i] = { ce, 1.0f };
+                        }
+                    }
+                }
+            }
+
+            // 2. Record current layer's unique experts for this step
+            l.last_uniq = g.lru.uniq;
+            l.last_step = step_gen;
+
+            // 3. Predict & prefetch uncached experts for next_il
+            const int32_t next_il = l.next_il;
+            if (next_il >= 0 && !l.trans.empty()) {
+                const int32_t * next_slots = g.lru.slot_map[next_il];
+                pref_touched.clear();
+                for (int32_t e : g.lru.uniq) {
+                    for (const auto & te : l.trans[e]) {
+                        if (te.next_e < 0 || te.score <= 0.0f) {
+                            continue;
+                        }
+                        if (next_slots[te.next_e] < g.n_slots) {
+                            continue; // already cached in VRAM
+                        }
+                        if (pref_scores[te.next_e] == 0.0f) {
+                            pref_touched.push_back(te.next_e);
+                        }
+                        pref_scores[te.next_e] += te.score;
+                    }
+                }
+                pref_cands.clear();
+                for (int32_t ne : pref_touched) {
+                    if (pref_scores[ne] >= prefetch_thresh) {
+                        pref_cands.push_back(ne);
+                    }
+                }
+                std::sort(pref_cands.begin(), pref_cands.end(), [&](int32_t a, int32_t b) {
+                    return pref_scores[a] > pref_scores[b];
+                });
+                for (int32_t ne : pref_touched) {
+                    pref_scores[ne] = 0.0f;
+                }
+
+                // host RAM/page-cache prefetch (zero VRAM eviction)
+                if ((prefetch_mode == 2 || prefetch_mode == 3) && !pref_cands.empty()) {
+                    const size_t n_host = std::min<size_t>(pref_cands.size(), (size_t) prefetch_k * 2);
+                    const layer & nl = layers[next_il];
+#ifdef _WIN32
+                    if (fn_prefetch_vm != nullptr) {
+                        std::vector<win32_mem_range> ranges;
+                        ranges.reserve(n_host * nl.experts.size());
+                        for (size_t ci = 0; ci < n_host; ++ci) {
+                            const int32_t pe = pref_cands[ci];
+                            for (const ggml_tensor * w : nl.experts) {
+                                const size_t esz = w->nb[2];
+                                ranges.push_back({ (PVOID) ((uint8_t *) w->data + (size_t) pe * esz), esz });
+                            }
+                        }
+                        if (!ranges.empty()) {
+                            fn_prefetch_vm(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+                            stats_pref_host += n_host;
+                        }
+                    }
+#elif defined(__linux__)
+                    for (size_t ci = 0; ci < n_host; ++ci) {
+                        const int32_t pe = pref_cands[ci];
+                        for (const ggml_tensor * w : nl.experts) {
+                            const size_t esz = w->nb[2];
+                            madvise((uint8_t *) w->data + (size_t) pe * esz, esz, MADV_WILLNEED);
+                        }
+                    }
+                    stats_pref_host += n_host;
+#endif
+                }
+
+                // VRAM prefetch via dedicated async transfer queue (avoid blocking Direct I/O sync inside copy())
+                if ((prefetch_mode == 1 || prefetch_mode == 3) && !reader && !pref_cands.empty()) {
+                    if (pref_cands.size() > (size_t) prefetch_k) {
+                        pref_cands.resize((size_t) prefetch_k);
+                    }
+                    g.lru.prefetch_plan(il, next_il, step_gen, pref_cands, pref_fills);
+                    const layer & nl = layers[next_il];
+                    for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
+                        const ggml_tensor * w    = nl.experts[ip];
+                        ggml_tensor       * bank = g.banks[ip];
+                        const size_t expert_size = w->nb[2];
+                        for (size_t i = 0; i < pref_fills.size();) {
+                            size_t n = 1;
+                            while (i + n < pref_fills.size() && pref_fills[i + n].expert == pref_fills[i].expert + (int32_t) n && pref_fills[i + n].slot == pref_fills[i].slot + (int32_t) n) {
+                                n++;
+                            }
+                            const uint8_t * src = (const uint8_t *) w->data + pref_fills[i].expert*expert_size;
+                            ggml_backend_tensor_set_async(backend, bank, src, pref_fills[i].slot*expert_size, n*expert_size);
+                            stats_pref_bytes += n*expert_size;
+                            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                                if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                                    const int64_t rows = g.scale_rows[ip][k];
+                                    const size_t scale_size = rows*sizeof(float);
+                                    ggml_backend_tensor_set_async(backend, scale_bank, nl.scales[ip][k].data() + pref_fills[i].expert*rows, pref_fills[i].slot*scale_size, n*scale_size);
+                                    stats_pref_bytes += n*scale_size;
+                                }
+                            }
+                            i += n;
+                        }
+                    }
+                    stats_pref_issued += pref_fills.size();
+                }
+            }
+        }
+
         return true;
     }
 
@@ -1451,6 +1792,12 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
+        if (stats_pref_issued > 0 || stats_pref_host > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefetch: issued = %zu, hits = %zu (%.2f%%), uploaded = %.2f MiB, host_prefetched = %zu\n",
+                stats_pref_issued, stats_pref_hits,
+                stats_pref_issued > 0 ? 100.0*stats_pref_hits/stats_pref_issued : 0.0,
+                stats_pref_bytes/1024.0/1024.0, stats_pref_host);
         }
     }
 };
