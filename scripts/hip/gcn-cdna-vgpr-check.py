@@ -4,6 +4,21 @@ import sys
 from collections import defaultdict
 import re
 
+try:
+    from itanium_demangler import parse as demangle  # ty: ignore[import-not-found]
+except ImportError:
+    demangle = None
+
+
+def format_name(name):
+    if demangle is None:
+        return name
+    try:
+        demangled = demangle(name)
+    except Exception:
+        return name
+    return f"{name} [{demangled}]" if demangled is not None else name
+
 
 def parse_log_file(filepath):
     functions = defaultdict(lambda: {'vgprs': 0, 'spill': 0, 'location': ''})
@@ -90,7 +105,7 @@ def main():
         total_vgprs = int(data['vgprs']) + int(data['spill'])
         if total_vgprs > 256 and is_ignored(func_name, total_vgprs) and func_name not in printed_ignored:
             location = data.get('location', log_file)
-            print(f"{location}: {func_name} - Total VGPRs: {total_vgprs} ({data['vgprs']} + {data['spill']}) [IGNORED]")  # noqa: NP100
+            print(f"{location}: {format_name(func_name)} - Total VGPRs: {total_vgprs} ({data['vgprs']} + {data['spill']}) [IGNORED]")  # noqa: NP100
             printed_ignored.add(func_name)
 
     # Then print new functions with issues in red
