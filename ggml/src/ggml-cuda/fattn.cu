@@ -3458,15 +3458,17 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
         }
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias the MMA (Turing+), tile (AMD), and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        const bool mma_rows_ok  = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc);
+        const bool tile_rows_ok = GGML_CUDA_CC_IS_AMD(cc);
+        if (!((mma_rows_ok || tile_rows_ok) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA/tile kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
@@ -3474,7 +3476,10 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        if (mma_rows_ok) {
+            return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        }
+        return Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
