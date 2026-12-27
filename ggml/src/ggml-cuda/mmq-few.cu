@@ -34,6 +34,10 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
+        case GGML_TYPE_IQ2_XXS: return mmq_few_unit_size_of<GGML_TYPE_IQ2_XXS>();
+        case GGML_TYPE_IQ2_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ2_XS>();
+        case GGML_TYPE_IQ2_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ2_S>();
+        case GGML_TYPE_IQ3_XXS: return mmq_few_unit_size_of<GGML_TYPE_IQ3_XXS>();
         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
@@ -944,11 +948,25 @@ static __global__ void mul_mat_q_few(
 // A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_IQ3_S  || type == GGML_TYPE_IQ3_XXS ||
+           type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS ||
+           type == GGML_TYPE_Q4_K   || type == GGML_TYPE_Q5_K  || type == GGML_TYPE_Q6_K;
 }
 
 // the reduction over the warps
 static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
+
+static constexpr __host__ __device__ int mmq_few_wmma_lut_bytes(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ3_S:   return 512*int(sizeof(uint32_t));
+        case GGML_TYPE_IQ3_XXS: return 256*int(sizeof(uint32_t));
+        case GGML_TYPE_IQ2_XXS: return 256*int(sizeof(uint64_t));
+        case GGML_TYPE_IQ2_XS:  return 512*int(sizeof(uint64_t));
+        case GGML_TYPE_IQ2_S:   return 1024*int(sizeof(uint64_t));
+        default:                return 0;
+    }
+}
 
 #if defined(AMD_WMMA_AVAILABLE)
 
@@ -1199,10 +1217,326 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
     }
 }
 
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_xs(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_iq4_xs * bx = (const block_iq4_xs *) x;
+    const float d = __half2float(bx->d);
+    const int scales_h = bx->scales_h;
+    const int scales_l = get_int_b2(bx->scales_l, 0);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int ls = (((scales_l >> (4*s)) & 0x0F) | (((scales_h >> (2*s)) & 0x03) << 4)) - 32;
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int l = 0; l < MMQ_FEW_WMMA_NE; ++l) {
+            const int2 v = get_int_from_table_16(get_int_b2(bx->qs + 16*s, i0 + l), kvalues_iq4nl);
+            b_lo[l] = v.x;
+            b_hi[l] = v.y;
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b_lo);
+        mmq_few_wmma(C, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]*ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
+    const block_iq3_s * bx = (const block_iq3_s *) x;
+    const float d = __half2float(bx->d);
+    const int qh_lo = get_int_b2(bx->qh, 0);
+    const int qh_hi = get_int_b2(bx->qh, 1);
+    const int sc32  = get_int_b2(bx->scales, 0);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int qh = ((s < 4 ? qh_lo : qh_hi) >> (8*(s % 4))) & 0xFF;
+        const int ls = 1 + 2*((sc32 >> (4*s)) & 0x0F);
+        const uint32_t signs32 = get_int_b2(bx->signs, s);
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            const uint32_t qs_lo = *(const uint16_t *)(bx->qs + 8*s + i0);
+            const uint32_t qs_hi = *(const uint16_t *)(bx->qs + 8*s + 4 + i0);
+            const uint32_t s_lo  = (signs32 >> (4*i0)) & 0xFF;
+            const uint32_t s_hi  = (signs32 >> (16 + 4*i0)) & 0xFF;
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int k_lo = i0 + l;
+                const int k_hi = 4 + i0 + l;
+                const int grid_lo = s_lut[((qs_lo >> (8*l)) & 0xFF) | (((qh >> k_lo) & 1) << 8)];
+                const int grid_hi = s_lut[((qs_hi >> (8*l)) & 0xFF) | (((qh >> k_hi) & 1) << 8)];
+                const int sign_lo = (s_lo >> (4*l)) & 0x0F;
+                const int sign_hi = (s_hi >> (4*l)) & 0x0F;
+                const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0);
+                const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0);
+                b_lo[l] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+                b_hi[l] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < MMQ_FEW_WMMA_NE; ++l) {
+                const int k_lo = i0 + l;
+                const int k_hi = 4 + i0 + l;
+                const int grid_lo = s_lut[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
+                const int grid_hi = s_lut[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
+                const int sign_lo = (signs32 >> (4*k_lo)) & 0x0F;
+                const int sign_hi = (signs32 >> (4*k_hi)) & 0x0F;
+                const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0);
+                const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0);
+                b_lo[l] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+                b_hi[l] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            }
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b_lo);
+        mmq_few_wmma(C, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]*ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
+    const block_iq3_xxs * bx = (const block_iq3_xxs *) x;
+    const float d = __half2float(bx->d);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const uint32_t aux32 = get_int_b2(bx->qs, QK_K/16 + s);
+        const float ls = 0.5f*(aux32 >> 28) + 0.25f;
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int p = 0; p < MMQ_FEW_WMMA_NE/2; ++p) {
+            const int p_lo = i0/2 + p;
+            const int p_hi = 2 + i0/2 + p;
+
+            const uint32_t q_lo = *(const uint16_t *)(bx->qs + 8*s + 2*p_lo);
+            const uint32_t sg_lo = unpack_ksigns(aux32 >> (7*p_lo));
+            const int m0_lo = __vcmpne4(sg_lo & 0x08040201, 0);
+            const int m1_lo = __vcmpne4(sg_lo & 0x80402010, 0);
+            b_lo[2*p + 0] = __vsub4(s_lut[q_lo & 0xFF] ^ m0_lo, m0_lo);
+            b_lo[2*p + 1] = __vsub4(s_lut[q_lo >> 8]   ^ m1_lo, m1_lo);
+
+            const uint32_t q_hi = *(const uint16_t *)(bx->qs + 8*s + 2*p_hi);
+            const uint32_t sg_hi = unpack_ksigns(aux32 >> (7*p_hi));
+            const int m0_hi = __vcmpne4(sg_hi & 0x08040201, 0);
+            const int m1_hi = __vcmpne4(sg_hi & 0x80402010, 0);
+            b_hi[2*p + 0] = __vsub4(s_lut[q_hi & 0xFF] ^ m0_hi, m0_hi);
+            b_hi[2*p + 1] = __vsub4(s_lut[q_hi >> 8]   ^ m1_hi, m1_hi);
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b_lo);
+        mmq_few_wmma(C, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * (float(C.x[v]) * ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_xs(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
+    const block_iq2_xs * bx = (const block_iq2_xs *) x;
+    const float d = 0.125f * __half2float(bx->d);
+    const int scales_lo = get_int_b2(bx->scales, 0);
+    const int scales_hi = get_int_b2(bx->scales, 1);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int sc_b = ((s < 4 ? scales_lo : scales_hi) >> (8*(s % 4))) & 0xFF;
+        const int ls0 = 2*(sc_b & 0x0F) + 1;
+        const int ls1 = 2*(sc_b >> 4) + 1;
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int p = 0; p < MMQ_FEW_WMMA_NE/2; ++p) {
+            const int p_lo = i0/2 + p;
+            const int p_hi = 2 + i0/2 + p;
+
+            const uint16_t q_lo = bx->qs[4*s + p_lo];
+            const uint2 g_lo = ((const uint2 *) s_lut)[q_lo & 0x1FF];
+            const uint32_t sg_lo = unpack_ksigns(q_lo >> 9);
+            const int m0_lo = __vcmpne4(sg_lo & 0x08040201, 0);
+            const int m1_lo = __vcmpne4(sg_lo & 0x80402010, 0);
+            b_lo[2*p + 0] = __vsub4(g_lo.x ^ m0_lo, m0_lo);
+            b_lo[2*p + 1] = __vsub4(g_lo.y ^ m1_lo, m1_lo);
+
+            const uint16_t q_hi = bx->qs[4*s + p_hi];
+            const uint2 g_hi = ((const uint2 *) s_lut)[q_hi & 0x1FF];
+            const uint32_t sg_hi = unpack_ksigns(q_hi >> 9);
+            const int m0_hi = __vcmpne4(sg_hi & 0x08040201, 0);
+            const int m1_hi = __vcmpne4(sg_hi & 0x80402010, 0);
+            b_hi[2*p + 0] = __vsub4(g_hi.x ^ m0_hi, m0_hi);
+            b_hi[2*p + 1] = __vsub4(g_hi.y ^ m1_hi, m1_hi);
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C_lo;
+        mmq_few_tile_c C_hi;
+        mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+        mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*ls0 + C_hi.x[v]*ls1);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
+    const block_iq2_s * bx = (const block_iq2_s *) x;
+    const float d = 0.125f * __half2float(bx->d);
+    const int qh_lo = get_int_b2(bx->qh, 0);
+    const int qh_hi = get_int_b2(bx->qh, 1);
+    const int scales_lo = get_int_b2(bx->scales, 0);
+    const int scales_hi = get_int_b2(bx->scales, 1);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int qh   = ((s < 4 ? qh_lo : qh_hi) >> (8*(s % 4))) & 0xFF;
+        const int sc_b = ((s < 4 ? scales_lo : scales_hi) >> (8*(s % 4))) & 0xFF;
+        const int ls0 = 2*(sc_b & 0x0F) + 1;
+        const int ls1 = 2*(sc_b >> 4) + 1;
+        const uint32_t q32  = get_int_b2(bx->qs, s);
+        const uint32_t sb32 = get_int_b2(bx->qs, QK_K/32 + s);
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int p = 0; p < MMQ_FEW_WMMA_NE/2; ++p) {
+            const int p_lo = i0/2 + p;
+            const int p_hi = 2 + i0/2 + p;
+
+            const uint2 g_lo = ((const uint2 *) s_lut)[((q32 >> (8*p_lo)) & 0xFF) | ((qh << (8 - 2*p_lo)) & 0x300)];
+            const int sb_lo = (sb32 >> (8*p_lo)) & 0xFF;
+            const int m0_lo = __vcmpne4(((sb_lo & 0x03) << 7) | ((sb_lo & 0x0C) << 21), 0);
+            const int m1_lo = __vcmpne4(((sb_lo & 0x30) << 3) | ((sb_lo & 0xC0) << 17), 0);
+            b_lo[2*p + 0] = __vsub4(g_lo.x ^ m0_lo, m0_lo);
+            b_lo[2*p + 1] = __vsub4(g_lo.y ^ m1_lo, m1_lo);
+
+            const uint2 g_hi = ((const uint2 *) s_lut)[((q32 >> (8*p_hi)) & 0xFF) | ((qh << (8 - 2*p_hi)) & 0x300)];
+            const int sb_hi = (sb32 >> (8*p_hi)) & 0xFF;
+            const int m0_hi = __vcmpne4(((sb_hi & 0x03) << 7) | ((sb_hi & 0x0C) << 21), 0);
+            const int m1_hi = __vcmpne4(((sb_hi & 0x30) << 3) | ((sb_hi & 0xC0) << 17), 0);
+            b_hi[2*p + 0] = __vsub4(g_hi.x ^ m0_hi, m0_hi);
+            b_hi[2*p + 1] = __vsub4(g_hi.y ^ m1_hi, m1_hi);
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C_lo;
+        mmq_few_tile_c C_hi;
+        mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+        mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*ls0 + C_hi.x[v]*ls1);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_xxs(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
+    const block_iq2_xxs * bx = (const block_iq2_xxs *) x;
+    const float d = 0.125f * __half2float(bx->d);
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const uint32_t aux8_32 = get_int_b2(bx->qs, 2*s);
+        const uint32_t aux32   = get_int_b2(bx->qs, 2*s + 1);
+        const int ls = (aux32 >> 27) | 1;
+        int b_lo[MMQ_FEW_WMMA_NE];
+        int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int p = 0; p < MMQ_FEW_WMMA_NE/2; ++p) {
+            const int p_lo = i0/2 + p;
+            const int p_hi = 2 + i0/2 + p;
+
+            const uint2 g_lo = ((const uint2 *) s_lut)[(aux8_32 >> (8*p_lo)) & 0xFF];
+            const uint32_t sg_lo = unpack_ksigns(aux32 >> (7*p_lo));
+            const int m0_lo = __vcmpne4(sg_lo & 0x08040201, 0);
+            const int m1_lo = __vcmpne4(sg_lo & 0x80402010, 0);
+            b_lo[2*p + 0] = __vsub4(g_lo.x ^ m0_lo, m0_lo);
+            b_lo[2*p + 1] = __vsub4(g_lo.y ^ m1_lo, m1_lo);
+
+            const uint2 g_hi = ((const uint2 *) s_lut)[(aux8_32 >> (8*p_hi)) & 0xFF];
+            const uint32_t sg_hi = unpack_ksigns(aux32 >> (7*p_hi));
+            const int m0_hi = __vcmpne4(sg_hi & 0x08040201, 0);
+            const int m1_hi = __vcmpne4(sg_hi & 0x80402010, 0);
+            b_hi[2*p + 0] = __vsub4(g_hi.x ^ m0_hi, m0_hi);
+            b_hi[2*p + 1] = __vsub4(g_hi.y ^ m1_hi, m1_hi);
+        }
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b_lo);
+        mmq_few_wmma(C, yf.qs[1], b_hi);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]*ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
 template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, const uint32_t * s_lut, float (&sum)[8]) {
     if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        mmq_few_wmma_vec_dot_iq4_xs<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        mmq_few_wmma_vec_dot_iq3_s<half>(x, y, s_lut, sum);
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        mmq_few_wmma_vec_dot_iq3_xxs<half>(x, y, s_lut, sum);
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        mmq_few_wmma_vec_dot_iq2_xs<half>(x, y, s_lut, sum);
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        mmq_few_wmma_vec_dot_iq2_s<half>(x, y, s_lut, sum);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        mmq_few_wmma_vec_dot_iq2_xxs<half>(x, y, s_lut, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
@@ -1216,7 +1550,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
 
 // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
 template <ggml_type type, bool half>
-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
+__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 2)
 static __global__ void mul_mat_q_few_wmma(
         const char * x, const int4 * y_ptr, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
@@ -1229,6 +1563,27 @@ static __global__ void mul_mat_q_few_wmma(
     static_assert(mmq_few_wmma_supported(type), "unsupported type");
 
     extern __shared__ float buf_sum_mmq_few_wmma[];
+    uint32_t * s_lut = (uint32_t *) buf_sum_mmq_few_wmma;
+    if constexpr (mmq_few_wmma_lut_bytes(type) > 0) {
+        constexpr int nwords = mmq_few_wmma_lut_bytes(type) / int(sizeof(uint32_t));
+        const uint32_t * g_lut = nullptr;
+        if constexpr (type == GGML_TYPE_IQ3_S) {
+            g_lut = iq3s_grid;
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            g_lut = iq3xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+            g_lut = (const uint32_t *) iq2xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+            g_lut = (const uint32_t *) iq2xs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ2_S) {
+            g_lut = (const uint32_t *) iq2s_grid;
+        }
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        for (int idx = tid; idx < nwords; idx += nwarps*warp_size) {
+            s_lut[idx] = g_lut[idx];
+        }
+        __syncthreads();
+    }
 
     const int row0        = blockIdx.x*MMQ_FEW_NROWS;
     const int channel_dst = blockIdx.y;
@@ -1243,7 +1598,11 @@ static __global__ void mul_mat_q_few_wmma(
 
     float sum[8] = {0.0f};
     for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, s_lut, sum);
+    }
+
+    if constexpr (mmq_few_wmma_lut_bytes(type) > 0) {
+        __syncthreads();
     }
 
     // reduce the sums over the warps
@@ -1373,7 +1732,8 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+    const int nbytes_shared = std::max(MMQ_FEW_WMMA_NBYTES_SHARED, mmq_few_wmma_lut_bytes(type));
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
@@ -1396,11 +1756,17 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
 static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
         switch (type) {
-            case GGML_TYPE_Q4_K:   return make_int2(3, 16);
-            case GGML_TYPE_Q5_K:   return make_int2(3, 16);
-            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
-            case GGML_TYPE_IQ4_NL: return make_int2(6, 16);
-            default:               return make_int2(0,  0);
+            case GGML_TYPE_Q4_K:    return make_int2(3, 16);
+            case GGML_TYPE_Q5_K:    return make_int2(3, 16);
+            case GGML_TYPE_Q6_K:    return make_int2(5, 16);
+            case GGML_TYPE_IQ4_NL:  return make_int2(6, 16);
+            case GGML_TYPE_IQ3_S:   return make_int2(3, 16);
+            case GGML_TYPE_IQ3_XXS: return make_int2(3, 16);
+            case GGML_TYPE_IQ2_XS:  return make_int2(3, 16);
+            case GGML_TYPE_IQ2_S:   return make_int2(3, 16);
+            case GGML_TYPE_IQ2_XXS: return make_int2(3, 16);
+            case GGML_TYPE_IQ4_XS:  return make_int2(3, 16);
+            default:                return make_int2(0,  0);
         }
     }
     if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
@@ -1450,6 +1816,24 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
             break;
         case GGML_TYPE_IQ4_NL:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_XS>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ3_S:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_XXS>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_S>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XXS>(src0, src1, dst, src1_q.get(), stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");
@@ -1591,6 +1975,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 
     if (mmq_few_use_wmma(cc)) {
         return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
+    }
+
+    if (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS) {
+        return 0;
     }
 
     // NVIDIA Ampere to Blackwell
