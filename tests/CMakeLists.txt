@@ -248,6 +248,10 @@ if ((GGML_CUDA OR GGML_HIP) AND NOT GGML_BACKEND_DL AND (NOT WIN32 OR NOT BUILD_
     set_tests_properties(test-moe-devsort PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# TurboQuant InnerQ calibration across CUDA graph replays; 77: no CUDA or HIP device, or no graph was captured
+llama_build_and_test(test-turbo-innerq-cuda-graph.cpp LABEL "turbo")
+set_tests_properties(test-turbo-innerq-cuda-graph PROPERTIES SKIP_RETURN_CODE 77)
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
 llama_build_and_test(test-jinja.cpp)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
