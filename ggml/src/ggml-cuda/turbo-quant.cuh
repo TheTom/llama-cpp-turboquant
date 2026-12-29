@@ -262,13 +262,27 @@ static void turbo_innerq_finalize(int group_size) {
 static int     innerq_seen_group_size = 0;
 static int64_t innerq_seen_ne00       = 0;
 
+static bool turbo_innerq_stream_is_capturing(cudaStream_t stream) {
+#ifdef USE_CUDA_GRAPH
+    cudaStreamCaptureStatus status;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    return status != cudaStreamCaptureStatusNone;
+#else
+    GGML_UNUSED(stream);
+    return false;
+#endif
+}
+
 // Host: called before each set_rows kernel launch
-// capturing: the stream records a CUDA graph. The device reads and writes below are
-// not allowed then, turbo_innerq_poll does them before the next capture or replay.
-static void turbo_innerq_check_finalize(int group_size, int64_t ne00, bool capturing = false) {
+// While the stream records a CUDA graph the device reads and writes below are not
+// allowed, turbo_innerq_poll does them before the next capture or replay.
+static void turbo_innerq_check_finalize(int group_size, int64_t ne00, cudaStream_t stream) {
+    // off or final: nothing to check, and no query of the stream
+    if (innerq_initialized && innerq_enabled != 1) return;
+
     innerq_seen_group_size = group_size;
     innerq_seen_ne00       = ne00;
-    if (capturing) return;
+    if (turbo_innerq_stream_is_capturing(stream)) return;
 
     if (!innerq_initialized) {
         turbo_innerq_init();
@@ -295,6 +309,9 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00, bool captu
 
     // Check if calibration is complete
     if (innerq_enabled == 1) {
+        // the reads are on the default stream, which does not wait for the non-blocking compute
+        // stream: wait here, so that every kernel launched so far has added all of its rows
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         int count = 0;
         CUDA_CHECK(cudaMemcpyFromSymbol(&count, d_innerq_count, sizeof(int)));
         if (count >= innerq_target_tokens) {
@@ -304,10 +321,9 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00, bool captu
 }
 
 // Host: called before a graph is captured or replayed, where no set_rows host code can check
-static void turbo_innerq_poll(void) {
+static void turbo_innerq_poll(cudaStream_t stream) {
     if (innerq_seen_group_size == 0) return;
-    if (innerq_initialized && innerq_enabled != 1) return;
-    turbo_innerq_check_finalize(innerq_seen_group_size, innerq_seen_ne00);
+    turbo_innerq_check_finalize(innerq_seen_group_size, innerq_seen_ne00, stream);
 }
 
 // ---- 4-bit centroids (Lloyd-Max for N(0, 1/128)) ----

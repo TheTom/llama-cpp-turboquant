@@ -6100,7 +6100,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     if (use_cuda_graph) {
         // InnerQ calibration check: set_rows cannot do it while capturing, and does not run on replay
-        ggml_cuda_turbo_innerq_poll();
+        ggml_cuda_turbo_innerq_poll(cuda_ctx->stream());
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
