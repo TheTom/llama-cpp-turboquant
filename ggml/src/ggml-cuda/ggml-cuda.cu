@@ -8439,6 +8439,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      src0_type == GGML_TYPE_TQ4_1S) && src1_type == GGML_TYPE_F32) {
                     return true;
                 }
+                // a copy of a quantized tensor to the same type copies the blocks, which
+                // needs the same shape on both sides
+                if (src0_type == src1_type && ggml_is_quantized(src0_type) &&
+                    (src0_type == GGML_TYPE_TURBO2_0 || src0_type == GGML_TYPE_TURBO3_0 ||
+                     src0_type == GGML_TYPE_TURBO4_0 || src0_type == GGML_TYPE_TURBO5_0 ||
+                     src0_type == GGML_TYPE_TURBO6_0 || src0_type == GGML_TYPE_TQ3_1S ||
+                     src0_type == GGML_TYPE_TQ4_1S || src0_type == GGML_TYPE_TQ3_4S)) {
+                    return ggml_are_same_shape(op->src[0], op);
+                }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q4_0) {
                     return true;
                 }
