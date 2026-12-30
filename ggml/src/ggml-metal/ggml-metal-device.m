@@ -203,77 +203,6 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
 // note: defined below, after struct ggml_metal_device
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev);
 
-                if (ggml_metal_device_get_props(dev)->has_bfloat) {
-                    [prep setObject:@"1" forKey:@"GGML_METAL_HAS_BF16"];
-                }
-
-                if (ggml_metal_device_get_props(dev)->has_tensor) {
-                    [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
-                }
-
-#if GGML_METAL_EMBED_LIBRARY
-                [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
-#endif
-
-                // TurboQuant: auto-select dequant path based on hardware
-                // M1/M2/M3/M4 (no tensor API): 4-mag LUT (+38-45% decode at long ctx)
-                // M5+ (has tensor API): 8-entry full LUT (best decode speed)
-                {
-                    const char * force_4mag = getenv("TURBO_FORCE_4MAG");
-                    // Always compile with 4-mag support. The dispatch code selects
-                    // 4-mag vs 8-LUT based on context depth at runtime.
-                    // Pre-M5: always 4-mag (constant cache too slow)
-                    // M5+: 4-mag for mid-context (8K-20K), 8-LUT otherwise
-                    if (!ggml_metal_device_get_props(dev)->has_tensor || (force_4mag && force_4mag[0] == '1')) {
-                        [prep setObject:@"1" forKey:@"TURBO_USE_4MAG"];
-                        GGML_LOG_INFO("%s: turbo3 using 4-mag LUT%s\n", __func__,
-                            force_4mag ? " (forced)" : " (pre-M5 hardware)");
-                    }
-                    // Sparse V dequant: skip V for negligible attention weights
-                    // Enabled by default on all Metal (validated: PPL identical, NIAH 9/9, 30+ testers)
-                    // Opt-out via TURBO_SPARSE_V=0
-                    const char * sparse_v_env = getenv("TURBO_SPARSE_V");
-                    const bool sparse_v_disabled = sparse_v_env && sparse_v_env[0] == '0';
-                    if (!sparse_v_disabled) {
-                        [prep setObject:@"1" forKey:@"TURBO_SPARSE_V"];
-                        GGML_LOG_INFO("%s: turbo3 sparse V dequant enabled (opt-out: TURBO_SPARSE_V=0)\n", __func__);
-                    }
-                    // TODO: context-adaptive dispatch — compile both 4-mag and 8-LUT
-                    // FA kernel instantiations, select based on ne11 (KV cache size)
-                    // at dispatch time in ggml_metal_op_flash_attn_ext()
-                }
-
-                // TurboQuant profiling: set TURBO_PROFILE_MODE env var (0-4)
-                {
-                    const char * pm = getenv("TURBO_PROFILE_MODE");
-                    if (pm && pm[0] >= '0' && pm[0] <= '4') {
-                        [prep setObject:[NSString stringWithUTF8String:pm] forKey:@"TURBO_PROFILE_MODE"];
-                        GGML_LOG_INFO("%s: TURBO_PROFILE_MODE=%s\n", __func__, pm);
-                    }
-                }
-
-                MTLCompileOptions * options = [MTLCompileOptions new];
-                options.preprocessorMacros = prep;
-
-                //[options setFastMathEnabled:false];
-
-                library = [device newLibraryWithSource:src options:options error:&error];
-                if (error) {
-                    GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
-                    return nil;
-                }
-
-#if !__has_feature(objc_arc)
-                [options release];
-#endif
-            }
-        }
-
-#if GGML_METAL_EMBED_LIBRARY
-        [src release];
-#endif // GGML_METAL_EMBED_LIBRARY
-
-        GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
 // the tensor API headers are exposed to the shader compiler only at Metal language version 4.0
 static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor) {
     if (!has_tensor) {
@@ -538,6 +467,35 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
+
+    // TurboQuant: always compile with the four-magnitude LUT, the dispatch code selects
+    // the 4-mag vs 8-LUT path based on the context depth at runtime
+    {
+        const char * force_4mag = getenv("TURBO_FORCE_4MAG");
+        if (!ggml_metal_device_get_props(dev)->has_tensor || (force_4mag && force_4mag[0] == '1')) {
+            [prep setObject:@"1" forKey:@"TURBO_USE_4MAG"];
+            GGML_LOG_INFO("%s: turbo3 using 4-mag LUT%s\n", __func__,
+                force_4mag ? " (forced)" : " (pre-M5 hardware)");
+        }
+    }
+
+    // sparse V dequant: skip V for negligible attention weights
+    {
+        const char * sparse_v_env = getenv("TURBO_SPARSE_V");
+        if (!sparse_v_env || sparse_v_env[0] != '0') {
+            [prep setObject:@"1" forKey:@"TURBO_SPARSE_V"];
+            GGML_LOG_INFO("%s: turbo3 sparse V dequant enabled (opt-out: TURBO_SPARSE_V=0)\n", __func__);
+        }
+    }
+
+    // TurboQuant profiling: set TURBO_PROFILE_MODE env var (0-4)
+    {
+        const char * pm = getenv("TURBO_PROFILE_MODE");
+        if (pm && pm[0] >= '0' && pm[0] <= '4' && pm[1] == '\0') {
+            [prep setObject:[NSString stringWithUTF8String:pm] forKey:@"TURBO_PROFILE_MODE"];
+            GGML_LOG_INFO("%s: TURBO_PROFILE_MODE=%s\n", __func__, pm);
+        }
+    }
 
 #if GGML_METAL_EMBED_LIBRARY
     GGML_LOG_INFO("%s: using embedded metal library\n", __func__);
@@ -2113,6 +2071,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, false,
                     ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
+        case GGML_OP_SET:
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
