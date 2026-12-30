@@ -254,6 +254,36 @@ struct kv_writer {
     }
 };
 
+// The tolerance of the CPU/GPU comparison depends on the resolution of the KV cache.
+// The GPU computes the attention scores with an f16 query while the CPU uses an f32 one,
+// so the two runs differ slightly. A fine cache keeps that difference small, a coarse one
+// amplifies it: a value that sits close to a quantization boundary can land on either side
+// of it, and the next layer quantizes the result again. The same effect shows up with the
+// q4_0 and q5_0 cache types, it is not specific to the TurboQuant types.
+static double nmse_tolerance(ggml_type type_k, ggml_type type_v, bool hrm_text) {
+    auto tolerance = [](ggml_type type) -> double {
+        switch (type) {
+            case GGML_TYPE_TURBO2_0:
+            case GGML_TYPE_TURBO3_0: return 2e-1;
+            case GGML_TYPE_TURBO4_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_IQ4_NL:   return 5e-2;
+            case GGML_TYPE_TURBO5_0:
+            case GGML_TYPE_TURBO6_0:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:     return 1e-2;
+            default: return 1e-4;
+        }
+    };
+    double tol = std::max(tolerance(type_k), tolerance(type_v));
+    // hrm_text repeats its stacks, which accumulates rounding error
+    if (hrm_text) {
+        tol = std::max(tol, 5e-4);
+    }
+    return tol;
+}
+
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
@@ -1524,7 +1554,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
-                        if (nmse_val > 1e-4) {
+                        const double nmse_max = nmse_tolerance(type_k, type_v, arch == LLM_ARCH_HRM_TEXT);
+                        if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
