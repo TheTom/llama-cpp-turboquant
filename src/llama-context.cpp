@@ -7,8 +7,15 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsv4.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-msa.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-stream-config.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1629,6 +1636,76 @@ uint32_t llama_context::n_threads_batch() const {
 
 llama_memory_t llama_context::get_memory() const {
     return memory.get();
+}
+
+// The memory implementations are separate classes without a common "type_k()/type_v()"
+// accessor on the base interface, so the effective cache type has to be resolved with a
+// downcast. This mirrors how llama-model.cpp::create_memory() picks the concrete type.
+// `want_k` selects K (true) or V (false). GGML_TYPE_COUNT means the memory has no single
+// representative K/V type: pure recurrent memory, or a composite cache like DSV4 whose
+// sub-caches are configured independently.
+static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool want_k) {
+    if (!mem) {
+        return GGML_TYPE_COUNT;
+    }
+
+    // plain unified/non-SWA KV cache
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return want_k ? kv->type_k() : kv->type_v();
+    }
+
+    // interleaved-SWA cache: base and swa sub-caches are built with the same requested
+    // type_k/type_v, so any auto-asymmetric rewrite is consistent between them
+    if (const auto * kv = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+        const llama_kv_cache * base = kv->get_base();
+        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+    }
+
+    // DeepSeek sparse-attention (DSA): the MLA cache is the real K/V cache
+    if (const auto * kv = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
+        const llama_kv_cache * mla = kv->get_mla();
+        return mla ? (want_k ? mla->type_k() : mla->type_v()) : GGML_TYPE_COUNT;
+    }
+
+    // MiniMax-style sparse attention (MSA): report the base attention cache
+    if (const auto * kv = dynamic_cast<const llama_kv_cache_msa *>(mem)) {
+        const llama_kv_cache * base = kv->get_base();
+        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+    }
+
+    // DSV4: raw token attention plus CSA/HCA compressed block caches and a lightning
+    // indexer key cache, all configured independently - there is no single type
+    if (dynamic_cast<const llama_kv_cache_dsv4 *>(mem)) {
+        return GGML_TYPE_COUNT;
+    }
+
+    // hybrid (recurrent + attention): report the attention sub-cache
+    if (const auto * hy = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        const llama_kv_cache * attn = hy->get_mem_attn();
+        return attn ? (want_k ? attn->type_k() : attn->type_v()) : GGML_TYPE_COUNT;
+    }
+
+    if (const auto * hy = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        const llama_kv_cache_iswa * attn = hy->get_mem_attn();
+        const llama_kv_cache *      base = attn ? attn->get_base() : nullptr;
+        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+    }
+
+    // pure recurrent memory (Mamba/RWKV-style): no K/V cache at all
+    if (dynamic_cast<const llama_memory_recurrent *>(mem)) {
+        return GGML_TYPE_COUNT;
+    }
+
+    // unknown memory implementation - do not guess
+    return GGML_TYPE_COUNT;
+}
+
+enum ggml_type llama_context::get_kv_type_k() const {
+    return llama_memory_get_kv_type(memory.get(), /* want_k */ true);
+}
+
+enum ggml_type llama_context::get_kv_type_v() const {
+    return llama_memory_get_kv_type(memory.get(), /* want_k */ false);
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -5387,6 +5464,22 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx) {
+    if (!ctx) {
+        return GGML_TYPE_COUNT;
+    }
+
+    return ctx->get_kv_type_k();
+}
+
+enum ggml_type llama_get_kv_cache_type_v(const struct llama_context * ctx) {
+    if (!ctx) {
+        return GGML_TYPE_COUNT;
+    }
+
+    return ctx->get_kv_type_v();
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {
