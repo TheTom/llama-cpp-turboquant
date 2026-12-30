@@ -379,7 +379,10 @@ static void ggml_compute_forward_dup_bytes(
         return;
     }
 
-    if (ggml_is_contiguous(dst)) {
+    // the fast path below treats type_size as the size of one element, which is only true for
+    // the types without a block. For a quantized type the row holds whole blocks, so the copy
+    // has to go through the block-wise path at the end of this function.
+    if (ggml_is_contiguous(dst) && !ggml_is_quantized(src0->type)) {
         size_t id = 0;
         char * dst_ptr = (char *) dst->data;
         const size_t rs = ne00 * type_size;
