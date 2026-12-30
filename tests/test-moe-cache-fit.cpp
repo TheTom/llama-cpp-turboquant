@@ -1,8 +1,11 @@
 #include "fit.h"
 
+#include "ggml-backend.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -160,6 +163,44 @@ int main() {
 
     expect(!common_moe_cache_plan_fit({}, one_pool, MiB, 0, 1).feasible,
             "an empty eligible device set should be rejected");
+
+    {
+        // the fit candidate must keep the user's own overrides in front of the fit's own:
+        // the loader stops at the first empty pattern, so an empty first slot drops them
+        llama_model_tensor_buft_override user_overrides[2] = {};
+        user_overrides[0].pattern = "per_layer_token_embd";
+        user_overrides[0].buft    = ggml_backend_cpu_buffer_type();
+
+        const auto no_eviction = common_fit_candidate_overrides(user_overrides, 1, {});
+        expect(no_eviction.size() == 2,
+                "a candidate without evictions holds the user's override and the terminator");
+        expect(no_eviction[0].pattern != nullptr && std::string(no_eviction[0].pattern) == "per_layer_token_embd",
+                "the user's own override must be kept");
+        expect(no_eviction[1].pattern == nullptr, "the candidate override list must be terminated");
+
+        const auto one_eviction = common_fit_candidate_overrides(
+                user_overrides, 1, {"blk\\.0\\.ffn_exps\\.block\\.[0-9]+\\.weight"});
+        expect(one_eviction.size() == 3,
+                "a candidate with one eviction holds the user's override, the eviction and the terminator");
+        expect(one_eviction[0].pattern != nullptr && std::string(one_eviction[0].pattern) == "per_layer_token_embd",
+                "the user's own override must come first");
+        expect(one_eviction[1].pattern != nullptr,
+                "the fit's own eviction must follow the user's override");
+        expect(one_eviction[2].pattern == nullptr, "the candidate override list must be terminated");
+
+        // the loader walk stops at the first empty pattern
+        int n_loaded = 0;
+        for (const auto * override = one_eviction.data(); override->pattern != nullptr; ++override) {
+            n_loaded++;
+        }
+        expect(n_loaded == 2, "the loader must see the user's override and the eviction");
+
+        n_loaded = 0;
+        for (const auto * override = no_eviction.data(); override->pattern != nullptr; ++override) {
+            n_loaded++;
+        }
+        expect(n_loaded == 1, "the loader must see the user's override alone");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d MoE cache fit tests failed\n", failures);
