@@ -2122,7 +2122,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     uint64_t nb_out = 0;
     int n_fuse = 1;
 
-    if (use_fusion) {
+    // the fused layout holds full state snapshots only, so emit_mode==1 is never fused
+    if (use_fusion && emit_mode == 0) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
 
@@ -2733,9 +2734,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 }
 
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
-static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
-
+static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -2789,7 +2788,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     if (op->src[0]->type == GGML_TYPE_F32 ||
         op->src[0]->type == GGML_TYPE_F16 ||
         op->src[0]->type == GGML_TYPE_BF16 ||
-        op->src[0]->type == GGML_TYPE_Q8_0) {
+        op->src[0]->type == GGML_TYPE_Q8_0 ||
+        op->src[0]->type == GGML_TYPE_TQ3_1S ||
+        op->src[0]->type == GGML_TYPE_TQ4_1S) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
     } else {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
@@ -2834,6 +2835,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         src0_base.nb[0] = ggml_type_size(src0_base.type);
 
         src1_rot = *op->src[1];
+        src1_rot.view_src = nullptr;
         src1_rot.buffer = op->buffer;
         src1_rot.data = (char *) op->data + ggml_nbytes(op);
 
@@ -2849,7 +2851,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    // The MMA path reads the original graph node, not the rotated ConvRot inputs.
+    if (!is_cr && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
@@ -2988,7 +2991,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         static const bool tq_no_rotate = getenv("TQ_NO_ROTATE") != nullptr;
 
         // TQ weight optimization: pre-rotate activations, use no-RHT dequant, then un-rotate
-        if (is_tq_weight && ne00 % 32 == 0 && !tq_no_rotate) {
+        if (is_tq_weight && ne00 % 32 == 0 && !tq_no_rotate &&
+                op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])) {
             // Step 1: Forward-rotate src1 in-place
             const int64_t n_act = (int64_t)ne10 * ne11 * ne12 * ne13;
             int64_t n_act_val = n_act;
@@ -3129,7 +3133,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
         }
-        return ggml_metal_op_mul_mat_mv(ctx, idx);
+        return ggml_metal_op_mul_mat_mv(ctx, op);
     }
 
     return 1;
@@ -3287,7 +3291,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
         {
             // TQ weight MoE: pre-rotate activations for rotated dispatch
-            if (is_tq_weight && ne00 % 32 == 0) {
+            if (is_tq_weight && ne00 % 32 == 0 &&
+                    op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])) {
                 const int64_t n_act = (int64_t)ne10 * ne11 * ne12 * ne13;
                 int64_t n_act_val = n_act;
 
@@ -3332,7 +3337,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-                ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
+
+                const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
 
                 ggml_metal_op_concurrency_reset(ctx);
 
@@ -4570,6 +4578,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         // simdgroups per threadgroup (a.k.a. warps)
         int32_t nsg = ne00 >= 512 ? 8 : 4;
+
+        // the quantized KV scratch can exceed the threadgroup limit for large heads
+        if (fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
+            nsg = 4;
+        }
 
         const size_t smem = fa_smem(nsg);
 
