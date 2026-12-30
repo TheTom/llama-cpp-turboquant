@@ -1216,7 +1216,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
             case GGML_OP_TURBO_WHT: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+                // one of the two sources can be replicated on all backends (the TurboQuant
+                // InnerQ scale), the other one carries the split
+                if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = src_ss[0];
+                } else if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = src_ss[1];
+                } else {
+                    split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+                }
             } break;
             default: {
                 GGML_ABORT("ggml op not implemented: %s", ggml_op_name(tensor->op));
