@@ -265,6 +265,52 @@ static __global__ void cpy_q_f32(const char * cx, char * cdst, const int64_t ne,
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
+// copy a quantized tensor to a quantized tensor of the same type: the blocks are copied as
+// they are, so the strides of both sides are honoured block by block
+template <int qk, int ts>
+static __global__ void cpy_q_q(const char * cx, char * cdst, const int64_t nblocks,
+                                 const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
+                                 const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
+                                 const int64_t nb12, const int64_t nb13) {
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= nblocks) {
+        return;
+    }
+
+    const int64_t nblk00 = ne00/qk; // blocks per row
+    const int64_t nblk10 = ne10/qk;
+
+    const int64_t i03 = i/(nblk00 * ne01 * ne02);
+    const int64_t i02 = (i - i03*nblk00*ne01*ne02) / (nblk00 * ne01);
+    const int64_t i01 = (i - i03*nblk00*ne01*ne02 - i02*nblk00*ne01) / nblk00;
+    const int64_t i00 = i - i03*nblk00*ne01*ne02 - i02*nblk00*ne01 - i01*nblk00;
+
+    const int64_t x_offset = i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    const int64_t i13 = i/(nblk10 * ne11 * ne12);
+    const int64_t i12 = (i - i13*nblk10*ne11*ne12) / (nblk10*ne11);
+    const int64_t i11 = (i - i13*nblk10*ne11*ne12 - i12*nblk10*ne11) / nblk10;
+    const int64_t i10 = i - i13*nblk10*ne11*ne12 - i12*nblk10*ne11 - i11*nblk10;
+
+    const int64_t dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+    ggml_cuda_pdl_sync();
+    memcpy(cdst + dst_offset, cx + x_offset, ts);
+}
+
+template <int qk, int ts>
+static void ggml_cpy_q_q_cuda(
+    const char * cx, char * cdst, const int64_t ne,
+    const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
+    const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
+    const int64_t nb12, const int64_t nb13, cudaStream_t stream) {
+    const int64_t nblocks = ne/qk;
+    const int64_t num_blocks = (nblocks + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+    cpy_q_q<qk, ts><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+        (cx, cdst, nblocks, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+}
+
 template<typename src_t, typename dst_t>
 static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const int64_t ne) {
     const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
@@ -691,6 +737,45 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     } else if (src0->type == GGML_TYPE_TQ3_1S && src1->type == GGML_TYPE_F32) {
         ggml_cpy_tq3_1s_f32_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == src1->type && ggml_are_same_shape(src0, src1) && ggml_is_quantized(src0->type)) {
+        // same quantized type on both sides: copy the blocks as they are
+        switch (src0->type) {
+            case GGML_TYPE_TURBO2_0:
+                ggml_cpy_q_q_cuda<QK_TURBO2, 34>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TURBO3_0:
+                ggml_cpy_q_q_cuda<QK_TURBO3, 50>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TURBO4_0:
+                ggml_cpy_q_q_cuda<QK_TURBO4, 66>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TURBO5_0:
+                ggml_cpy_q_q_cuda<QK_TURBO5, 82>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TURBO6_0:
+                ggml_cpy_q_q_cuda<QK_TURBO6, 98>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TQ3_1S:
+                ggml_cpy_q_q_cuda<QK_TQ3_0, 16>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TQ4_1S:
+                ggml_cpy_q_q_cuda<QK_TQ4_1S, 20>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            case GGML_TYPE_TQ3_4S:
+                ggml_cpy_q_q_cuda<QK_TQ3_4S, 56>
+                    (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+                break;
+            default:
+                GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,
+                        ggml_type_name(src0->type), ggml_type_name(src1->type));
+        }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q4_0) {
         ggml_cpy_f32_q4_0_cuda
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
