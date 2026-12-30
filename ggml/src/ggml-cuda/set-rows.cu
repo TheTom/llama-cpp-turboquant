@@ -2,6 +2,10 @@
 #include "cpy-utils.cuh"
 #include "turbo-quant.cuh"
 
+void ggml_cuda_turbo_innerq_poll(cudaStream_t stream) {
+    turbo_innerq_poll(stream);
+}
+
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
 // Generic quantized set_rows kernel template. See the DstRowBase comment on
@@ -610,7 +614,7 @@ static void set_rows_cuda_turbo3(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(group_size, ne00);
+    turbo_innerq_check_finalize(group_size, ne00, stream);
 
     // Launch 1: full groups with WHT rotation
     if (n_full_groups > 0) {
@@ -964,7 +968,7 @@ static void set_rows_cuda_turbo2(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(group_size, ne00);
+    turbo_innerq_check_finalize(group_size, ne00, stream);
 
     if (n_full_groups > 0) {
         const int64_t ne_total = n_full_groups * ne01 * ne02 * ne03;
@@ -1186,7 +1190,7 @@ static void set_rows_cuda_turbo4(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(QK_TURBO4, ne00);
+    turbo_innerq_check_finalize(QK_TURBO4, ne00, stream);
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
@@ -1573,7 +1577,7 @@ static void set_rows_cuda_turbo6(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(QK_TURBO6, ne00);
+    turbo_innerq_check_finalize(QK_TURBO6, ne00, stream);
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
@@ -1611,7 +1615,7 @@ static void set_rows_cuda_turbo5(
     const int64_t s12 = nb12/sizeof(idx_t);
 
     // InnerQ: check/finalize calibration before kernel launch
-    turbo_innerq_check_finalize(QK_TURBO5, ne00);
+    turbo_innerq_check_finalize(QK_TURBO5, ne00, stream);
 
     if (n_blocks > 0) {
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
