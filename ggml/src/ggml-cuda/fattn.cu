@@ -2432,24 +2432,31 @@ void ggml_cuda_flash_attn_ext_streamed(
     CUDA_CHECK(cudaGetLastError());
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
+
+// one list per group of ncols1 queries: a column is selected if any query of the group can see it
+template <int ncols1, bool oob>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
-        const half * mask_ptr, int32_t * indices_ptr, const int ne30, const int n_kv_max,
-        const int64_t s31, const int64_t s33) {
+        const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
+        const int n_kv_max, const int64_t s31, const int64_t s33) {
     ggml_cuda_pdl_sync();
 
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int values_per_lane = 8;
     const int tid      = threadIdx.x;
-    const int warp     = tid / WARP_SIZE;
-    const int lane     = tid % WARP_SIZE;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
     const int sequence = blockIdx.y;
-    const int query    = blockIdx.x;
+    const int group    = blockIdx.x;
 
-    const half * mask = mask_ptr + sequence*s33 + query*s31;
-    int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + query)*n_kv_max;
+    const int q0 = group*ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
 
-    __shared__ int warp_offsets[256/WARP_SIZE];
+    const half * mask = mask_ptr + sequence*s33 + q0*s31;
+    int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + group)*n_kv_max;
+
+    __shared__ int warp_offsets[256/warp_size];
     __shared__ int row_count;
     __shared__ int chunk_count;
 
@@ -2459,14 +2466,20 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     __syncthreads();
 
     for (int i0 = 0; i0 < ne30; i0 += blockDim.x*values_per_lane) {
-        uint32_t selected_warp[values_per_lane];
+        ggml_cuda_thread_mask_t selected_warp[values_per_lane];
         int warp_count = 0;
 #pragma unroll
         for (int item = 0; item < values_per_lane; ++item) {
-            const int i = i0 + (warp*values_per_lane + item)*WARP_SIZE + lane;
-            const bool selected = i < ne30 && isfinite(__half2float(mask[i]));
-            selected_warp[item] = __ballot_sync(0xFFFFFFFF, selected);
-            warp_count += __popc(selected_warp[item]);
+            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            bool selected = false;
+            if (i < ne30) {
+#pragma unroll
+                for (int q = 0; q < ncols1; ++q) {
+                    selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+                }
+            }
+            selected_warp[item] = ggml_cuda_ballot((int) selected);
+            warp_count += ggml_cuda_popc(selected_warp[item]);
         }
 
         if (lane == 0) {
@@ -2477,7 +2490,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         if (tid == 0) {
             int offset = 0;
 #pragma unroll
-            for (int iw = 0; iw < 256/WARP_SIZE; ++iw) {
+            for (int iw = 0; iw < 256/warp_size; ++iw) {
                 const int count = warp_offsets[iw];
                 warp_offsets[iw] = offset;
                 offset += count;
@@ -2486,16 +2499,16 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         }
         __syncthreads();
 
-        const uint32_t lane_mask = lane == 0 ? 0 : (1u << lane) - 1;
+        const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : ((ggml_cuda_thread_mask_t)1 << lane) - 1;
         int warp_item_offset = 0;
 #pragma unroll
         for (int item = 0; item < values_per_lane; ++item) {
-            const int i = i0 + (warp*values_per_lane + item)*WARP_SIZE + lane;
-            const int dst = row_count + warp_offsets[warp] + warp_item_offset + __popc(selected_warp[item] & lane_mask);
-            if ((selected_warp[item] & (uint32_t(1) << lane)) && dst < n_kv_max) {
+            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            const int dst = row_count + warp_offsets[warp] + warp_item_offset + ggml_cuda_popc(selected_warp[item] & lane_mask);
+            if ((selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max) {
                 indices[dst] = i;
             }
-            warp_item_offset += __popc(selected_warp[item]);
+            warp_item_offset += ggml_cuda_popc(selected_warp[item]);
         }
         __syncthreads();
 
@@ -2505,76 +2518,95 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         __syncthreads();
     }
 
-    const int count = row_count;
+    const int count = min(row_count, n_kv_max);
     for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
         indices[i] = -1;
+    }
+    if (tid == 0) {
+        counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
     }
     __syncthreads();
 
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t n_kv_max, cudaStream_t stream) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(mask, indices, n_kv_max, stream);
-    GGML_ABORT("sparse flash attention is only supported on NVIDIA CUDA");
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
-    const dim3 blocks_num(mask->ne[1], mask->ne[3], 1);
+    const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
-    ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices, launch_params,
-        (const half *) mask->data, indices, int(mask->ne[0]), n_kv_max, s31, s33);
+    // the last group of queries is partial only if ncols1 does not divide n_queries
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
+                                             flash_attn_mask_to_sparse_indices<8, false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 }
 
-bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(ctx, dst);
+bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
     return false;
 #else
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * mask = dst->src[3];
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-
-    float max_bias = 0.0f;
-    float logit_softcap = 0.0f;
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-
-    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
-        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, 2LL*n_kv_max);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-}
-
-// The (ncols1, ncols2) instance the generic MMA-f16 launch path picks (switch_ncols2/switch_ncols1 below, used for every
-// head size the AMD WMMA path supports). The launcher and ggml_cuda_get_best_fattn_kernel both call these, so selection
-// checks the instance that will actually be launched (#251).
-static bool ggml_cuda_fattn_mma_use_gqa_opt(const ggml_tensor * dst) {
-    const ggml_tensor * KQV  = dst;
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
     float max_bias = 0.0f;
-    memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    // On CDNA only the DKQ=576 kernel variant with ncols2=16 is compiled with sparse support.
+    if (amd_mfma_available(cc) && !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 1, 16)) {
+        return false;
+    }
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+    const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+#endif // !defined(GGML_USE_MUSA)
+}
+
+// Whether the GQA packing of the MMA-f16 launch path applies: the mask is shared by the Q
+// heads of a K/V head, there is no ALiBi bias and the K/V rows are aligned.
+static bool ggml_cuda_fattn_mma_use_gqa_opt(const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    // with kv_rows the kernel iterates over the mask columns
+    const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations. Quantized tensors
     //     (incl. turbo2/3/4) are skipped here: their loaders dequantize into SMEM via the
     //     swizzled/padded tile helpers rather than reading nb[] directly, so the 16-byte-stride
     //     alignment this loop checks for doesn't apply to them.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // a mask with a head dimension is not shared by the Q heads of a K/V head
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -2586,9 +2618,12 @@ static bool ggml_cuda_fattn_mma_use_gqa_opt(const ggml_tensor * dst) {
             }
         }
     }
+
     return use_gqa_opt;
 }
 
+// The ncols2 the generic MMA-f16 launch path picks, so that the selector can check the instance
+// that will actually be launched (#251).
 static int ggml_cuda_fattn_mma_ncols2(const int cc, const int DKQ, const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -2608,6 +2643,19 @@ static int ggml_cuda_fattn_mma_ncols2(const int cc, const int DKQ, const ggml_te
             return 2;
         }
         return 1;
+    }
+
+    // On RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask.
+    if (amd_wmma_available(cc)) {
+        if (use_gqa_opt && gqa_ratio % 8 == 0) {
+            return 8;
+        }
+        if (use_gqa_opt && gqa_ratio % 4 == 0) {
+            return 4;
+        }
+        if (use_gqa_opt && gqa_ratio % 2 == 0) {
+            return 2;
+        }
     }
 
     if (use_gqa_opt && gqa_ratio > 4) {
@@ -2642,14 +2690,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
-        if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(ctx, dst)) {
+        // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
+        constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2>(ctx, dst);
             return;
         }
     }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
     const int ncols = ggml_cuda_fattn_mma_ncols(cc, DKQ, ncols2, Q->ne[1]);
 
@@ -2678,36 +2728,40 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 template <int DKQ, int DV>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    GGML_UNUSED(dst);
 
-    // ggml_cuda_fattn_mma_ncols2 holds the choice (Volta's modulo rule, otherwise the GQA ratio thresholds) so that
-    // ggml_cuda_get_best_fattn_kernel sees the same instance.
-    switch (ggml_cuda_fattn_mma_ncols2(cc, DKQ, dst)) {
+    const bool use_gqa_opt = ggml_cuda_fattn_mma_use_gqa_opt(dst);
+
+    const int ncols2 = ggml_cuda_fattn_mma_ncols2(cc, DKQ, dst);
+
+    switch (ncols2) {
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
-            return;
+            break;
         case 4:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 4>(ctx, dst);
-            return;
+            break;
         case 2:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2>(ctx, dst);
-            return;
-        default:
+            break;
+        case 1:
             if constexpr (DKQ <= 256) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);
+                break;
             } else {
                 GGML_ABORT("fatal error");
             }
-            return;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
 // ---------------------------------------------------------------------------
 // turbo4 fused MMA decode dispatch (mirrors the f16 switch helpers, type-parametric).
-// Only reached from the fused gate in ggml_cuda_flash_attn_ext (turbo KV decode, Q->ne[1] <= 4, turing MMA; which
-// pairs at which head dims: turbo56_matched and turbo234_matched there).
+// Only reached from the gate for turbo4 K==V, D in {128,256}, Q->ne[1] <= 4, turing MMA.
 //
 // The reachable (ncols1, ncols2) set for Q->ne[1] in {1..4} with GQA-packing is exactly
-// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} - the 7 compiled instances per D (no (8,1) at 512). Each ncols2
+// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} — the 7 compiled instances per D. Each ncols2
 // has an explicit dispatcher so ONLY those pairs are instantiated (an unguarded ncols1=8/ncols2
 // fallthrough would also instantiate uncompiled cases like (8,4) -> link error).
 
@@ -2737,7 +2791,8 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     // Mirror the f16 use_gqa_opt computation. Quantized tensors are skipped in the nb%16 loop.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // A mask with a head dimension is not shared by the Q heads of a K/V head.
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -2765,47 +2820,7 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_c
         ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 4, 2, type_K, type_V>(ctx, dst);
         return;
     }
-    if constexpr (DKQ <= 256) {
-        ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
-    } else {
-        GGML_ABORT("fatal error"); // supports_op needs GQA > 1 at head dim 512
-    }
-}
-
-// Fused turbo MMA decode for a K/V pair with a turbo5_0 / turbo6_0 side: maps the runtime K/V types onto the
-// compiled instances. The gate in ggml_cuda_flash_attn_ext calls this only for a pair that
-// ggml_cuda_fattn_mma_turbo56_pair_compiled accepts.
-template <int D, ggml_type type_K, ggml_type type_V>
-static void ggml_cuda_flash_attn_ext_mma_turbo56_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if constexpr (ggml_cuda_fattn_mma_turbo56_pair_compiled(type_K, type_V)) {
-        ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<D, D, type_K, type_V>(ctx, dst);
-    } else {
-        GGML_ABORT("fatal error");
-    }
-}
-
-template <int D, ggml_type type_K>
-static void ggml_cuda_flash_attn_ext_mma_turbo56_v(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    switch (dst->src[2]->type) {
-        case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO2_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO3_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO4_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO5_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO5_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO6_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO6_0>(ctx, dst); break;
-        default: GGML_ABORT("fatal error");
-    }
-}
-
-template <int D>
-static void ggml_cuda_flash_attn_ext_mma_turbo56(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    switch (dst->src[1]->type) {
-        case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO2_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO3_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO4_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO5_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO5_0>(ctx, dst); break;
-        case GGML_TYPE_TURBO6_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO6_0>(ctx, dst); break;
-        default: GGML_ABORT("fatal error");
-    }
+    ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
 }
 
 // Env latch for the fused turbo MMA decode path. DEFAULT ON.
@@ -2816,7 +2831,8 @@ static void ggml_cuda_flash_attn_ext_mma_turbo56(ggml_backend_cuda_context & ctx
 // reduction trees (tensor-core fragment order vs per-thread VEC order), so a near-tie greedy
 // token can flip (~1 in ~25 tokens on a hard tie). This is the same irreducible f16-order
 // difference that exists between the base f16-MMA and f16-VEC kernels — not a regression — but
-// it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 returns to the generic dispatch (VEC for 1-token steps at D 128/256).
+// it fails strict token-identity. GGML_TURBO_MMA_FUSED=0 is the VEC kill-switch for anyone who
+// needs that identity guarantee back.
 static bool ggml_cuda_turbo_mma_fused() {
     static const bool v = []{
         const char * s = getenv("GGML_TURBO_MMA_FUSED");
@@ -2834,9 +2850,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * mask = dst->src[3];
 
     switch (Q->ne[0]) {
+        case 40:
+            GGML_ASSERT(V->ne[0] == 40);
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 40,  40>(ctx, dst);
+            break;
         case 64:
             GGML_ASSERT(V->ne[0] == 64);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 64,  64>(ctx, dst);
+            break;
+        case 72:
+            GGML_ASSERT(V->ne[0] == 72);
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 72,  72>(ctx, dst);
             break;
         case 80:
             GGML_ASSERT(V->ne[0] == 80);
@@ -2905,8 +2929,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
 
             GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
             const int gqa_ratio = Q->ne[2] / K->ne[2];
-            if (gqa_ratio == 20) { // GLM 4.7 Flash
-                if (cc >= GGML_CUDA_CC_DGX_SPARK) {
+            if (amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
+            } else if (gqa_ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) { // GLM 4.7 Flash
+                if (cc >= GGML_CUDA_CC_GB10) {
                     if (Q->ne[1] <= 8) {
                         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
                         break;
@@ -2963,24 +2989,168 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         } break;
         default:
             GGML_ABORT("fatal error");
-            break;
     }
 }
 
-#define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
-    {                                                                                                            \
-        const bool type_K_okay = K->type == (type_K) || (K->type == GGML_TYPE_F32 && (type_K) == GGML_TYPE_F16); \
-        const bool type_V_okay = V->type == (type_V) || (V->type == GGML_TYPE_F32 && (type_V) == GGML_TYPE_F16); \
-        if (Q->ne[0] == (D) && type_K_okay && type_V_okay) {                                                     \
-            ggml_cuda_flash_attn_ext_vec_case<D, type_K, type_V>(ctx, dst);                                      \
-            return;                                                                                              \
-        }                                                                                                        \
-    }                                                                                                            \
+#define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
+    if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
+        if ((head_size == 0 || head_size == (D)) &&                                                                                 \
+            type_K == GGML_TYPE_##type_K_case && type_V == GGML_TYPE_##type_V_case) {                                                \
+            return ggml_cuda_flash_attn_ext_vec_case<D, GGML_TYPE_##type_K_case, GGML_TYPE_##type_V_case>;                         \
+        }                                                                                                                          \
+    }                                                                                                                              \
 
-#define FATTN_VEC_CASES_ALL_D(type_K, type_V) \
-    FATTN_VEC_CASE( 64, type_K, type_V)       \
-    FATTN_VEC_CASE(128, type_K, type_V)       \
-    FATTN_VEC_CASE(256, type_K, type_V)       \
+#define FATTN_VEC_CASES_ALL_D(type_K_case, type_V_case) \
+    FATTN_VEC_CASE( 64, type_K_case, type_V_case)       \
+    FATTN_VEC_CASE(128, type_K_case, type_V_case)       \
+    FATTN_VEC_CASE(256, type_K_case, type_V_case)       \
+
+// turbo5_0/turbo6_0 blocks hold 128 values, so those pairs have no head dim 64 instance.
+#define FATTN_VEC_CASES_NO_D64(type_K_case, type_V_case) \
+    FATTN_VEC_CASE(128, type_K_case, type_V_case)       \
+    FATTN_VEC_CASE(256, type_K_case, type_V_case)       \
+
+typedef void (* fattn_vec_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Vector kernel for the given head size and K/V types, nullptr if its template instance was not compiled.
+// head_size == 0 matches any head size, so this also answers whether a K/V pair is supported.
+static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, const ggml_type type_K_in, const ggml_type type_V_in) {
+    const ggml_type type_K = type_K_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_K_in;
+    const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
+    FATTN_VEC_CASES_ALL_D(F16,  F16)
+    FATTN_VEC_CASES_ALL_D(Q4_0, F16)
+    FATTN_VEC_CASES_ALL_D(Q4_1, F16)
+    FATTN_VEC_CASES_ALL_D(Q5_0, F16)
+    FATTN_VEC_CASES_ALL_D(Q5_1, F16)
+    FATTN_VEC_CASES_ALL_D(Q8_0, F16)
+    FATTN_VEC_CASES_ALL_D(BF16, F16)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, F16)
+
+    FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q4_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q4_0)
+    FATTN_VEC_CASES_ALL_D(BF16, Q4_0)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_0)
+
+    FATTN_VEC_CASES_ALL_D(F16,  Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q4_1)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q4_1)
+    FATTN_VEC_CASES_ALL_D(BF16, Q4_1)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_1)
+
+    FATTN_VEC_CASES_ALL_D(F16,  Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q5_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q5_0)
+    FATTN_VEC_CASES_ALL_D(BF16, Q5_0)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_0)
+
+    FATTN_VEC_CASES_ALL_D(F16,  Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q5_1)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
+    FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_1)
+
+    FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q4_1, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q5_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q5_1, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q8_0)
+
+    FATTN_VEC_CASES_ALL_D(F16,  BF16)
+    FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
+    FATTN_VEC_CASES_ALL_D(Q4_1, BF16)
+    FATTN_VEC_CASES_ALL_D(Q5_0, BF16)
+    FATTN_VEC_CASES_ALL_D(Q5_1, BF16)
+    FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
+    FATTN_VEC_CASES_ALL_D(BF16, BF16)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, BF16)
+
+    FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(Q4_1, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(Q5_0, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(Q5_1, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
+
+    // TurboQuant KV cache types.
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, F16)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(TURBO2_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(TURBO2_0, TURBO6_0)
+
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, F16)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(TURBO3_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(TURBO3_0, TURBO6_0)
+
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, F16)
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(TURBO4_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(TURBO4_0, TURBO6_0)
+
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, F16)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, Q8_0)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, TURBO2_0)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, TURBO3_0)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(TURBO5_0, TURBO6_0)
+
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, F16)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, Q8_0)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, TURBO2_0)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, TURBO3_0)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(TURBO6_0, TURBO6_0)
+
+    // TurboQuant V cache with a non-turbo K cache.
+    // The auto-asymmetric cache mode upgrades K to q8_0 while V stays turbo,
+    // so these pairs need a compiled vector kernel instance as well.
+    FATTN_VEC_CASES_ALL_D(F16,  TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(F16,  TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(F16,  TURBO4_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0, TURBO4_0)
+    FATTN_VEC_CASES_NO_D64(F16,  TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(Q8_0, TURBO5_0)
+    FATTN_VEC_CASES_NO_D64(F16,  TURBO6_0)
+    FATTN_VEC_CASES_NO_D64(Q8_0, TURBO6_0)
+
+    return nullptr;
+}
+
+// A K/V pair has a compiled vector kernel instance, independent of the head size.
+static bool ggml_cuda_fattn_vec_pair_supported(const ggml_type type_K, const ggml_type type_V) {
+    return ggml_cuda_get_fattn_vec_case(0, type_K, type_V) != nullptr;
+}
 
 #define FATTN_VEC_CASE_D512(type_K, type_V)                                                                          \
     {                                                                                                                \
@@ -2993,191 +3163,53 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     }                                                                                                                \
 
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_tensor * Q = dst->src[0];
-    ggml_tensor * K = dst->src[1];
-    ggml_tensor * V = dst->src[2];
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
 
-    // D=512 decode (ncols=1) VEC path: K=q8_0 + common V types.
 #ifdef GGML_USE_HIP
+    // D=512 decode (ncols=1) VEC path: K=q8_0 + common V types.
+#if GGML_CUDA_FA_Q8_0_F16
     FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_F16)
+#endif
+#if GGML_CUDA_FA_Q8_0_Q8_0
     FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+#endif
+#if GGML_CUDA_FA_Q8_0_BF16
     FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_BF16)
-    FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0)
+#endif
+#if GGML_CUDA_FA_Q8_0_TURBO2_0
     FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0)
+#endif
+#if GGML_CUDA_FA_Q8_0_TURBO3_0
+    FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0)
+#endif
+#if GGML_CUDA_FA_Q8_0_TURBO4_0
     FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0)
 #endif
+#endif // GGML_USE_HIP
 
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_F16)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q4_0)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q4_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q4_1)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q5_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q5_0)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q5_1)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q5_1)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q8_0)
-
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_1, GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_0, GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q5_1, GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_BF16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_BF16)
-#else
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_BF16)
-
-    // Mixed f16/bf16 + q8_0 KV cache types (default build)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_F16)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_BF16)
-#endif // GGML_CUDA_FA_ALL_QUANTS
-
-    // TurboQuant3 KV cache types (always enabled)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0)
-
-    // Mixed turbo3/q8_0 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0,     GGML_TYPE_TURBO3_0)
-
-    // Mixed f16/turbo3 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,      GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_F16)
-
-    // TurboQuant2 KV cache types (always enabled)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0)
-
-    // Mixed turbo2/q8_0 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0,     GGML_TYPE_TURBO2_0)
-
-    // Mixed f16/turbo2 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,      GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_F16)
-
-    // Mixed turbo3/turbo2 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0)
-
-    // TurboQuant4 KV cache types (always enabled)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0)
-
-    // Mixed turbo4/q8_0 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0,     GGML_TYPE_TURBO4_0)
-
-    // Mixed f16/turbo4 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,      GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_F16)
-
-    // Mixed turbo4/turbo3 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0)
-
-    // Mixed turbo4/turbo2 KV cache types
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0)
-
-    // turbo5_0 / turbo6_0 KV cache types. Their blocks hold 128 values, so only head dims
-    // 128 and 256 are instantiated. The default build carries the measured pairs; q8_0 K is
-    // included because the auto-asymmetric rule rewrites turbo5/turbo6 K to q8_0 at high GQA.
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_F16)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_F16)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0,     GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0,     GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_F16)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_F16)
-    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0,     GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0,     GGML_TYPE_TURBO5_0)
-
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-    // Unmeasured turbo5_0 / turbo6_0 cross pairs.
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_F16,      GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_F16,      GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO6_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_F16,      GGML_TYPE_TURBO5_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_F16,      GGML_TYPE_TURBO5_0)
-#endif // GGML_CUDA_FA_ALL_QUANTS
-
-    GGML_ABORT("fatal error");
+    fattn_vec_case_t vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type);
+    if (vec_case == nullptr) {
+        // The f16 fallback needs a generic f16 dequantizer for the types that are not f16 already.
+        // The turbo KV types have none, so they must have a compiled vector kernel instance.
+        const bool k_needs_f16 = K->type != GGML_TYPE_F16 && ggml_get_to_fp16_cuda(K->type) == nullptr;
+        const bool v_needs_f16 = V->type != GGML_TYPE_F16 && ggml_get_to_fp16_cuda(V->type) == nullptr;
+        if (k_needs_f16 || v_needs_f16) {
+            GGML_ABORT("fatal error: no FlashAttention vector kernel compiled for K/V types %s-%s",
+                ggml_type_name(K->type), ggml_type_name(V->type));
+        }
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
+            warned = true;
+        }
+        vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], GGML_TYPE_F16, GGML_TYPE_F16);
+    }
+    GGML_ASSERT(vec_case != nullptr);
+    vec_case(ctx, dst);
 }
 
 // Best FlashAttention kernel for a specific GPU:
@@ -3188,20 +3220,18 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
-static bool ggml_cuda_fattn_kv_type_supported(ggml_type type) {
+// K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
+static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
-            return true;
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
-#ifndef GGML_CUDA_FA_ALL_QUANTS
-            return false;
-#endif // GGML_CUDA_FA_ALL_QUANTS
-        case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
-        case GGML_TYPE_BF16:
+        case GGML_TYPE_F8_E4M3:
             return true;
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
@@ -3219,28 +3249,18 @@ static bool ggml_cuda_fattn_kv_type_supported(ggml_type type) {
     }
 }
 
-// K/V pairs with a turbo5_0 or turbo6_0 side that have vec instances compiled in (see
-// ggml_cuda_flash_attn_ext_vec). Any other pairing would pass the type checks and then abort at decode.
-static bool ggml_cuda_fattn_turbo56_pair_supported(ggml_type k, ggml_type v) {
-    auto is_turbo56 = [](ggml_type t) {
-        return t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
-    };
-    if (!is_turbo56(k) && !is_turbo56(v)) {
-        return true;
+// TurboQuant KV cache types.
+static bool ggml_cuda_fattn_turbo_type(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_TURBO5_0:
+        case GGML_TYPE_TURBO6_0:
+            return true;
+        default:
+            return false;
     }
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-    auto is_pair_type = [&](ggml_type t) {
-        return is_turbo56(t) || t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
-               t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16;
-    };
-    return is_pair_type(k) && is_pair_type(v);
-#else
-    if (is_turbo56(k)) {
-        return v == k || v == GGML_TYPE_TURBO3_0 || v == GGML_TYPE_TURBO4_0 || v == GGML_TYPE_Q8_0 || v == GGML_TYPE_F16 ||
-               (k == GGML_TYPE_TURBO6_0 && v == GGML_TYPE_TURBO5_0);
-    }
-    return k == GGML_TYPE_Q8_0;
-#endif // GGML_CUDA_FA_ALL_QUANTS
 }
 
 static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggml_tensor * dst) {
@@ -3254,6 +3274,10 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    // with kv_rows the kernel iterates over the mask columns
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -3262,8 +3286,9 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     // The effective batch size for the kernel can be increased by gqa_ratio.
-    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
+    //     or if the KV cache is not padded,
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -3334,28 +3359,13 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
             return BEST_FATTN_KERNEL_NONE;
     }
 
-#ifndef GGML_CUDA_FA_ALL_QUANTS
-    if (K->type != V->type) {
-        // Allow mixed KV types for combinations that have FA template instances compiled in:
-        // - turbo2/3/4 + q8_0 (turbo cache work)
-        // - turbo5_0/turbo6_0 pairs listed in ggml_cuda_fattn_turbo56_pair_supported
-        // - f16/bf16 + q8_0 (common K=f16, V=q8_0 setup)
-        auto is_kv_compat = [](ggml_type t) {
-            return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0
-                || t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0
-                || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
-        };
-        if (!is_kv_compat(K->type) || !is_kv_compat(V->type)) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        // bf16 only has mixed vec instances with q8_0
-        if ((K->type == GGML_TYPE_BF16 && V->type != GGML_TYPE_Q8_0) ||
-            (V->type == GGML_TYPE_BF16 && K->type != GGML_TYPE_Q8_0)) {
+    if (ggml_cuda_fattn_turbo_type(K->type) || ggml_cuda_fattn_turbo_type(V->type)) {
+        // The turbo KV types have no generic f16 dequantizer, so the exact pair needs a
+        // compiled vector kernel instance.
+        if (!ggml_cuda_fattn_vec_pair_supported(K->type, V->type)) {
             return BEST_FATTN_KERNEL_NONE;
         }
     }
-#endif // GGML_CUDA_FA_ALL_QUANTS
-
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
         return BEST_FATTN_KERNEL_NONE;
     }
@@ -3369,34 +3379,36 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
             (is_turbo(V->type) && V->ne[0] % 64 != 0)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        // turbo5_0/turbo6_0 pack 128 values per block. VEC instances exist for head dims 128 and 256 only. On CUDA at
-        // head dim 512 (Gemma 4 global layers), decode on Turing+ uses the fused MMA-turbo kernel for the turbo pairs
-        // with instances (ggml_cuda_fattn_mma_turbo56_pair_compiled, gate in ggml_cuda_flash_attn_ext); everything
-        // else converts K/V to f16 first and runs the generic MMA-f16 kernel (or the tile kernel at 128/256).
+        // turbo5_0/turbo6_0 pack 128 values per block and are instantiated for head dims 128 and 256 only
         auto is_turbo56 = [](ggml_type t) {
             return t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
         };
-        // Head dim 512 needs Turing+ MMA: at D=512 the Volta MMA-f16 switch only handles GQA ratios that are a multiple of 4.
-        auto turbo56_head_size_ok = [cc](int64_t ne0) {
-#ifdef GGML_USE_HIP
-            GGML_UNUSED(cc);
+        auto turbo56_head_size_ok = [](int64_t ne0) {
             return ne0 == 128 || ne0 == 256;
-#else
-            return ne0 == 128 || ne0 == 256 || (ne0 == 512 && turing_mma_available(cc));
-#endif
         };
-        // Only enable 512-wide turbo5/6 V for matching K and V widths.
         if ((is_turbo56(K->type) && !turbo56_head_size_ok(K->ne[0])) ||
-            (is_turbo56(V->type) && ((V->ne[0] == 512 && K->ne[0] != 512) || !turbo56_head_size_ok(V->ne[0])))) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        if (!ggml_cuda_fattn_turbo56_pair_supported(K->type, V->type)) {
+            (is_turbo56(V->type) && !turbo56_head_size_ok(V->ne[0]))) {
             return BEST_FATTN_KERNEL_NONE;
         }
     }
 
     if (mask && mask->ne[2] != 1) {
-        return BEST_FATTN_KERNEL_NONE;
+        // the kv_rows mask is compacted per sequence, it has no head dimension
+        if (kv_rows) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // the logit softcap kernels are compiled for these head sizes only
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    }
+
+    // only the MMA kernel reads K/V through kv_rows
+    if (kv_rows) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
+            BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -3425,10 +3437,15 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
 #endif // GGML_USE_HIP
 
     // If Turing tensor cores are available, use them:
-    if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+    if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 && !(gqa_ratio > 4 && K->ne[1] >= 8192)) {
+                // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
+                const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
+                    ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+                    ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+                if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+                        !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
@@ -3451,27 +3468,29 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 640 || Q->ne[0] == 192) ? 16 : 8);
     int gqa_ratio_eff = 1;
-    while (gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
+    while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
         gqa_ratio_eff *= 2;
     }
 
+    // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
+    const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        if (Q->ne[0] == 512 && gqa_ratio % 2 != 0) {
-            return BEST_FATTN_KERNEL_NONE; // At D=512 neither the tile nor the Volta MMA-f16 kernel has a case for an odd GQA ratio.
-        }
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
         if (Q->ne[1] * gqa_ratio_eff <= 16) {
-            return BEST_FATTN_KERNEL_TILE; // On Volta tensor cores are only faster for sufficiently large matrices.
-        }
-        if (Q->ne[0] == 512 && gqa_ratio % 4 != 0) {
-            return BEST_FATTN_KERNEL_TILE; // The Volta MMA-f16 switch has no D=512 case for GQA ratios that are not a multiple of 4.
+            return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // TQ: RDNA4 fast path for TurboQuant cache types — prefer VEC for quantized K/V at small q-cols
+    // On CDNA, the sparse MMA kernel is used for DKQ=576 regardless of the head size heuristics.
+    if (amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // TQ: RDNA4 fast path for TurboQuant cache types - prefer VEC for quantized K/V at small q-cols
     if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && gqa_opt_applies && Q->ne[0] <= 128 && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -3498,7 +3517,7 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
     }
 
     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
-    if ((amd_mfma_available(cc) && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+    if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if ((Q->ne[0] <= 64 && Q->ne[1] * gqa_ratio_eff > 8)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
@@ -3508,10 +3527,20 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
         if ((Q->ne[0] <= 256 && Q->ne[1] * gqa_ratio_eff > 64)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
+        if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * gqa_ratio_eff > 128) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
     }
 
-    // AMD WMMA is always faster than the tile kernel if the full tile width of 16 can be utilized.
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 128) && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[1] * gqa_ratio_eff > 8) {
+    // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
+    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
+    // The WMMA kernel is still much faster than the tile kernel for this case:
+    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
@@ -3529,11 +3558,11 @@ static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggm
             }
         }
     }
-    return BEST_FATTN_KERNEL_TILE;
+    return tile_kernel;
 }
 
-// Whether the kernel family picked above has device code for this op: the same predicates as the kernel guards, and
-// for MMA on AMD WMMA the (ncols1, ncols2) instance the launcher will pick (#251).
+// Whether the kernel family picked above has device code for this op: the same predicates as the
+// kernel guards, and for MMA on AMD WMMA the (ncols1, ncols2) instance the launcher will pick (#251).
 static bool ggml_cuda_fattn_kernel_has_code(const best_fattn_kernel kernel, const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -3544,7 +3573,7 @@ static bool ggml_cuda_fattn_kernel_has_code(const best_fattn_kernel kernel, cons
     const bool use_logit_softcap = logit_softcap != 0.0f;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_MMA_F16: {
+        case BEST_FATTN_KERNEL_MMA_F16:
             if (use_logit_softcap && !ggml_cuda_fattn_softcap_has_code(K->ne[0])) {
                 return false;
             }
@@ -3554,7 +3583,6 @@ static bool ggml_cuda_fattn_kernel_has_code(const best_fattn_kernel kernel, cons
                 return ggml_cuda_fattn_amd_wmma_has_code(K->ne[0], ncols/ncols2, ncols2);
             }
             return true;
-        }
         case BEST_FATTN_KERNEL_TILE:
             return !use_logit_softcap || ggml_cuda_fattn_softcap_has_code(V->ne[0]);
         case BEST_FATTN_KERNEL_VEC:
@@ -3589,6 +3617,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(device);
 
+    const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
@@ -3606,10 +3635,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = true;
             need_f16_V = true;
             break;
-        case BEST_FATTN_KERNEL_VEC:
-            need_f16_K = K->type == GGML_TYPE_F32;
-            need_f16_V = V->type == GGML_TYPE_F32;
-            break;
+        case BEST_FATTN_KERNEL_VEC: {
+            const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+            need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
+            need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
+        } break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -3624,58 +3654,69 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
 
     // Fused turbo MMA decode gate (DEFAULT ON, see ggml_cuda_turbo_mma_fused; GGML_TURBO_MMA_FUSED=0 disables).
-    // Routes turbo KV decode (Q->ne[1] <= 4, Turing+ MMA) for the pairs and head dims in turbo56_matched and
-    // turbo234_matched onto the GQA-packed MMA path (KV read once per head-group instead of per query head). Q is
-    // ALREADY graph-rotated (src/llama-graph.cpp) and the FA output is inverse-rotated there, so this
+    // Routes turbo2/3/4 K==V, D in {128,256}, decode (Q->ne[1] <= 4) onto the GQA-packed
+    // MMA path (KV read once per head-group instead of per query head). Q is ALREADY
+    // graph-rotated (src/llama-graph.cpp) and the FA output is inverse-rotated there, so this
     // path does NO inline FWHT and NO src swap. GGML_TURBO_MMA_FUSED=0 falls straight through
-    // to the generic dispatch (kill-switch): VEC only for the smallest steps at D 128/256, else f16 conversion + MMA-f16.
+    // to the original VEC dispatch (kill-switch).
     {
         const ggml_tensor * Q = dst->src[0];
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        // A turbo5_0 / turbo6_0 side with a turbo partner, at head dims 128, 256 and 512 (512 on CUDA only): the pairs in fattn-mma-turbo.cuh.
-        // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
-#if defined(GGML_USE_HIP)
-        constexpr bool turbo56_d512 = false;
-#else
-        constexpr bool turbo56_d512 = true;
-#endif // defined(GGML_USE_HIP)
-        const bool turbo56_matched = ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
-            (Q->ne[0] == 128 || Q->ne[0] == 256 || (Q->ne[0] == 512 && turbo56_d512)) &&
-            !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
-        // turbo4/turbo4 and turbo3/turbo3 at head dims 128 and 256, turbo2/turbo2 at 128 only. turbo2 + head dim 256
-        // intentionally has NO fused case (routes to VEC): at 2-bit KV the fused path's GQA-pack saving is tiny
-        // while the dequant/no-pipeline overhead is unchanged, so it is neutral on high-BW GPUs and regresses
-        // ~1-2.5% on bandwidth-limited ones (tester @everson: Gemma-12B / RTX 5060 Ti). VEC == baseline there.
-        // turbo2 + hd128 keeps fused (a +6.6..+69% depth win on dense models).
-        const bool turbo234_matched = K->type == V->type &&
-            (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
-             (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
-        if (ggml_cuda_turbo_mma_fused() && (turbo56_matched || turbo234_matched)
+        const bool turbo_matched =
+            (K->type == V->type &&
+             (K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO2_0 ||
+              K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0)) ||
+            // turbo6_0 / turbo5_0 K over a turbo3 V: the pair they are meant for, K and V decoded by
+            // their own tile loaders into the same GQA-packed tile.
+            ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO3_0) ||
+            // turbo4 V under a turbo6_0 / turbo5_0 K, and turbo5_0 V under a turbo6_0 K (head dim 256 only)
+            ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO4_0 && Q->ne[0] == 256) ||
+            (K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO5_0 && Q->ne[0] == 256);
+        if (ggml_cuda_turbo_mma_fused() && turbo_matched
                 && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)) {
-            if (turbo56_matched) {
-                switch (Q->ne[0]) {
-                    case 128: ggml_cuda_flash_attn_ext_mma_turbo56<128>(ctx, dst); return;
-                    case 256: ggml_cuda_flash_attn_ext_mma_turbo56<256>(ctx, dst); return;
-#if !defined(GGML_USE_HIP)
-                    case 512: ggml_cuda_flash_attn_ext_mma_turbo56<512>(ctx, dst); return;
-#endif // !defined(GGML_USE_HIP)
-                    default:  GGML_ABORT("fatal error");
+            if (V->type == GGML_TYPE_TURBO3_0 && (K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0)) {
+                if (Q->ne[0] == 128) {
+                    if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0>(ctx, dst); return; }
+                    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
                 }
+                if (Q->ne[0] == 256) {
+                    if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0>(ctx, dst); return; }
+                    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
+                }
+            }
+            if (Q->ne[0] == 256 && V->type == GGML_TYPE_TURBO4_0) {
+                if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0>(ctx, dst); return; }
+                if (K->type == GGML_TYPE_TURBO5_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO4_0>(ctx, dst); return; }
+            }
+            if (Q->ne[0] == 256 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO5_0) {
+                ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0>(ctx, dst); return;
             }
             if (Q->ne[0] == 128) {
                 switch (K->type) {
                     case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
                     case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
                     case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0>(ctx, dst); return;
-                    default: GGML_ABORT("fatal error");
+                    case GGML_TYPE_TURBO6_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0>(ctx, dst); return;
+                    case GGML_TYPE_TURBO5_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0>(ctx, dst); return;
+                    default: break;
                 }
             }
-            switch (K->type) {
-                case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
-                case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
-                default: GGML_ABORT("fatal error"); // turbo2 + head dim 256 is not matched above
+            if (Q->ne[0] == 256) {
+                switch (K->type) {
+                    case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
+                    case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
+                    case GGML_TYPE_TURBO6_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0>(ctx, dst); return;
+                    case GGML_TYPE_TURBO5_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0>(ctx, dst); return;
+                    // turbo2 + head_dim 256: intentionally NO fused case (routes to VEC via
+                    // default below). At 2-bit KV the fused path's GQA-pack saving is tiny while the
+                    // dequant/no-pipeline overhead is unchanged, so it is neutral on high-BW GPUs and
+                    // regresses ~1-2.5% on bandwidth-limited ones (tester @everson: Gemma-12B / RTX
+                    // 5060 Ti). VEC == baseline there. turbo2 + hd128 keeps fused (a +6.6..+69% depth
+                    // win on dense models); turbo3/turbo4 stay fused at both head dims.
+                    default: break;
+                }
             }
         }
     }
