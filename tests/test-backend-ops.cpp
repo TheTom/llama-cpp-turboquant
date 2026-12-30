@@ -17319,6 +17319,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // A small batch of queries over a mostly empty cache, at the shapes the recurrent
+    // and sliding window models use. The turbo KV types have a coarse quantization, so a
+    // small difference between the CPU and the GPU attention kernels shows up in the
+    // cached values of the next layer.
+    for (ggml_type type_kv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 256, 9, true, false, 0, 0, GGML_PREC_F32, type_kv, type_kv));
+    }
+
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
