@@ -43,8 +43,21 @@ llama_kv_cache_msa::llama_kv_cache_msa(
 
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
+    // the indexer keys are read with GET_ROWS, which has no kernel for the turbo types, and a
+    // turbo cache pads the head to a multiple of 128, which the indexer rows do not have.
+    // The indexer cache is its own cache, so it can use q8_0 while the main cache keeps the
+    // requested type.
+    const bool k_is_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
+                             type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 ||
+                             type_k == GGML_TYPE_TURBO6_0);
+    const ggml_type type_k_idx = k_is_turbo ? GGML_TYPE_Q8_0 : type_k;
+    if (type_k_idx != type_k) {
+        LLAMA_LOG_WARN("%s: the indexer cache has no GET_ROWS kernel for %s, using %s for it\n",
+                       __func__, ggml_type_name(type_k), ggml_type_name(type_k_idx));
+    }
+
     kv_idx = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_idx, type_k, type_v,
+            model, no_alloc, hparams_idx, type_k_idx, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_idx, reuse, nullptr);
 }

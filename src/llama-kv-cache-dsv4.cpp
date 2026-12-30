@@ -1273,16 +1273,38 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     dsv4_make_k_only(hparams_raw);
 
-    kv_raw = std::make_unique<llama_kv_cache_iswa>(
-            model, no_alloc, hparams_raw, type_k, type_v,
-            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
-            nullptr, filter_raw, reuse, nullptr);
-
     // V4.1: CSA slot = ratio 2, HCA slot = ratio 1, no overlap and no indexer compressor; the index K is stored
     // next to the compressed KV ([kv | index K]) and only the KV source layers own rows
     const bool is_v41 = model.arch == LLM_ARCH_DEEPSEEK41;
     const uint32_t ratio_csa = is_v41 ? 2u : DSV4_CSA_RATIO;
     const uint32_t ratio_hca = is_v41 ? 1u : DSV4_HCA_RATIO;
+
+    // the indexer keys are read with GET_ROWS, which has no kernel for the turbo types, and a
+    // turbo cache pads the head to a multiple of 128, which the indexer rows do not have.
+    // The indexer cache is its own cache, so it can use q8_0 while the other caches keep the
+    // requested type.
+    const bool k_is_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
+                             type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 ||
+                             type_k == GGML_TYPE_TURBO6_0);
+    const ggml_type type_k_lid = k_is_turbo ? GGML_TYPE_Q8_0 : type_k;
+
+    // V4.1 stores the index K next to the compressed KV in the same row, so the row is a
+    // composite of the attention head and the indexer head. A turbo cache pads the row to a
+    // multiple of 128, which shifts the index part, and the attention graph concatenates the
+    // raw and the compressed rows, so the two have to keep the same width. The V4.1 caches
+    // therefore cannot use a turbo type.
+    const ggml_type type_k_ds = (is_v41 && k_is_turbo) ? GGML_TYPE_Q8_0 : type_k;
+
+    if (type_k_lid != type_k || type_k_ds != type_k) {
+        LLAMA_LOG_WARN("%s: %s cannot store the indexer rows, using %s for the affected caches\n",
+                       __func__, ggml_type_name(type_k),
+                       ggml_type_name(type_k_lid != type_k ? type_k_lid : type_k_ds));
+    }
+
+    kv_raw = std::make_unique<llama_kv_cache_iswa>(
+            model, no_alloc, hparams_raw, type_k_ds, type_v,
+            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
+            nullptr, filter_raw, reuse, nullptr);
 
     if (is_v41) {
         const uint32_t n_embd_comp = model.hparams.n_embd_head_k() + model.hparams.indexer_head_size;
@@ -1372,13 +1394,18 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
         return !is_v41 && filter_csa(il);
     };
 
+    // the indexer keys are read with GET_ROWS, which has no kernel for the turbo types, and a
+    // turbo cache pads the head to a multiple of 128, which the indexer rows do not have.
+    // The indexer cache is its own cache, so it can use q8_0 while the compressed caches keep
+    // the requested type.
+
     const bool unified_compressed = false;
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_csa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_csa, type_k, type_v,
+            model, no_alloc, hparams_csa, type_k_ds, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr,
             "", false, nullptr, nullptr, kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes);
@@ -1387,7 +1414,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_hca));
 
     kv_hca = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_hca, type_k, type_v,
+            model, no_alloc, hparams_hca, type_k_ds, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
@@ -1395,7 +1422,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, type_k, type_v,
+            model, no_alloc, hparams_lid, type_k_lid, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
 
