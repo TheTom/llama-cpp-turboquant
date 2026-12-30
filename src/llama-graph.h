@@ -1587,5 +1587,13 @@ struct llm_graph_context {
             ggml_tensor * dense_3) const;
 };
 
+// remove the columns that a turbo cache added to every head of an attention output:
+// the output has the padded width of the V cache, the model expects the head dim
+ggml_tensor * llama_graph_unpad_v(
+        ggml_context * ctx0,
+        ggml_tensor * cur,
+        int64_t orig_v_head,
+        int64_t padded_v_head);
+
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);
