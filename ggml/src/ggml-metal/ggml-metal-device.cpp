@@ -98,6 +98,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_transpose(ggml_metal_library_t lib, ggml_type tsrc, ggml_type tdst) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_cpy_transpose_%s_%s", ggml_type_name(tsrc), ggml_type_name(tdst));
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(ggml_metal_library_t lib) {
     const char * name = "kernel_mul_mat_scale";
 
@@ -1006,7 +1021,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     // TQ weights only have simdgroup kernels, including the unrotated fallback.
     const bool is_tq = tsrc0 == GGML_TYPE_TQ3_1S || tsrc0 == GGML_TYPE_TQ4_1S;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool aligned = ggml_metal_tensor_is_aligned(op->src[0]) &&
+        ggml_metal_tensor_is_aligned(op->src[1]);
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 || !aligned;
 
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
@@ -1031,7 +1048,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
-    const bool use_tensor = has_tensor && !prec_f32;
+    const bool use_tensor = has_tensor && !prec_f32 && aligned;
 
     // src0 in the operand type can wrap device memory directly, which requires aligned rows
     const bool direct = use_tensor &&
@@ -1122,7 +1139,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 2;
                     nr1 = 1;
                     smem = 32*sizeof(float)*nr0;
-                    suffix = ne00 % 4 == 0 ? "_4" : "";
+                    suffix = ne00 % 4 == 0 &&
+                        ggml_metal_tensor_is_aligned(op->src[0]) &&
+                        ggml_metal_tensor_is_aligned(op->src[1]) ? "_4" : "";
                 }
             } break;
         case GGML_TYPE_Q1_0:
@@ -1312,6 +1331,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
+            } break;
+        case GGML_TYPE_TQ1_0:
+            {
+                nsg = N_SG_TQ1_0;
+                nr0 = N_R0_TQ1_0;
             } break;
         default:
             {
@@ -1497,9 +1521,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool prec_f32 = !is_tq && ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool aligned = ggml_metal_tensor_is_aligned(op->src[0]) &&
+        ggml_metal_tensor_is_aligned(op->src[1]);
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 || !aligned;
 
-    const bool use_tensor = props_dev->has_tensor && !prec_f32 && !is_tq;
+    const bool use_tensor = props_dev->has_tensor && !prec_f32 && aligned && !is_tq;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
@@ -1552,7 +1578,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = 2;
                 nr1 = 1;
                 smem = 32*sizeof(float)*nr0;
-                suffix = ne00 % 4 == 0 ? "_4" : "";
+                suffix = ne00 % 4 == 0 &&
+                    ggml_metal_tensor_is_aligned(op->src[0]) &&
+                    ggml_metal_tensor_is_aligned(op->src[1]) ? "_4" : "";
             } break;
         case GGML_TYPE_Q1_0:
             {
@@ -1632,16 +1660,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
+                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                    suffix = "_r4";
+                    nr0 = N_R0_ID_Q4_K;
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {
                 nsg = N_SG_Q5_K;
-                nr0 = N_R0_Q5_K;
+                nr0 = N_R0_ID_Q5_K;
+                if (ne00 == 512) {
+                    // rows of 2 super-blocks leave half of the lanes idle: two row groups a simdgroup
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                    suffix = "_r4";
+                    nr0 = N_R0_ID_Q6_K;
+                }
             } break;
         case GGML_TYPE_IQ2_XXS:
             {
@@ -1734,13 +1775,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
-                nr0 = N_R0_IQ4_XS;
+                nr0 = N_R0_ID_IQ4_XS;
                 smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
             {
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
+            } break;
+        case GGML_TYPE_TQ1_0:
+            {
+                nsg = N_SG_TQ1_0;
+                nr0 = N_R0_TQ1_0;
             } break;
         default:
             {
@@ -2391,7 +2437,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
     const char * t1_str = ggml_type_name(op->src[1]->type);
     const char * t_str  = ggml_type_name(op->type);
 
-    const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) && op->src[0]->type != GGML_TYPE_F8_E4M3;
+    const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) &&
+        op->src[0]->type != GGML_TYPE_F8_E4M3 && op->src[0]->type != GGML_TYPE_BF16;
 
     const bool is_cb = op->src[0]->ne[0] != op->src[1]->ne[0];
     const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536;
@@ -2515,7 +2562,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_library_t lib, const ggml_tensor * op, int n_fuse) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_library_t lib, const ggml_tensor * op, int n_fuse, ggml_type add_type) {
     assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
@@ -2537,6 +2584,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
                 default: GGML_ABORT("fatal error");
             } break;
         case GGML_OP_RMS_NORM:
+            if (op->src[0]->type == GGML_TYPE_BF16) {
+                switch (n_fuse) {
+                    case 1: snprintf(base, 256, "kernel_rms_norm_bf16");                 break;
+                    case 2: snprintf(base, 256, "kernel_rms_norm_mul_bf16");             break;
+                    case 3: snprintf(base, 256, "kernel_rms_norm_mul_add_bf16_%s",
+                            add_type == GGML_TYPE_BF16 ? "bf16" : "f32");                break;
+                    default: GGML_ABORT("fatal error");
+                }
+                break;
+            }
             switch (n_fuse) {
                 case 1: snprintf(base, 256, "kernel_rms_norm_f32%s", suffix);         break;
                 case 2: snprintf(base, 256, "kernel_rms_norm_mul_f32%s", suffix);     break;

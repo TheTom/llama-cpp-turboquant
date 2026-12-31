@@ -33,5 +33,6 @@
 #define GGML_TYPE_TURBO2_0 44u
 #define GGML_TYPE_TURBO3_0 47u
 #define GGML_TYPE_TURBO4_0 51u
+#define GGML_TYPE_F8_E4M3 43u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

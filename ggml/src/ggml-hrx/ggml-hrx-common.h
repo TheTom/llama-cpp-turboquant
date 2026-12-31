@@ -78,6 +78,10 @@ struct ggml_backend_hrx_context {
     size_t                     readback_used   = 0;
     bool                       readback_failed = false;
     std::vector<readback_copy> readback_copies;
+
+    // Grow-only device scratch for op partial results. Old buffers stay alive until the context is freed.
+    std::vector<ggml_backend_buffer_t> scratch;
+    ggml_tensor                        scratch_tensor = {};
 };
 
 // Logs a failed status and returns false. It frees the status.
@@ -95,6 +99,10 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context *         ctx,
                        const std::vector<int64_t> &       workload,
                        const std::vector<int64_t> &       scalars,
                        const std::vector<const ggml_tensor *> & buffers);
+
+// Returns a device scratch tensor of at least size bytes. Its contents do not persist between ops.
+// Returns nullptr on failure.
+const ggml_tensor * ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size);
 
 inline bool ggml_hrx_elem_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
     const size_t ts = ggml_type_size(t->type);
@@ -139,6 +147,11 @@ inline bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DI
         }
     }
     return true;
+}
+
+// True if the elements of a row are adjacent. A row with one element has no stride in the launch strides.
+inline bool ggml_hrx_unit_stride0(const ggml_tensor * t, const int64_t s[GGML_MAX_DIMS]) {
+    return t->ne[0] == 1 || s[0] == 1;
 }
 
 // True if a launch of x * y * z workgroups is inside the limits of the device.

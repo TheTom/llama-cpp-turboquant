@@ -2470,7 +2470,21 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
+    const ggml_type tsrc = op->src[0]->type;
+    const ggml_type tdst = op->type;
+
+    // source contiguous along dim 1 (e.g. ggml_cont(ggml_transpose(x))): copy in 32x32 tiles, so reads and writes are both coalesced
+    // only when the tiles are at least a quarter full, smaller matrices are faster with the regular kernel
+    const bool use_transpose =
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16 || tsrc == GGML_TYPE_BF16) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_BF16) &&
+        ggml_are_same_shape(op->src[0], op) &&
+        std::min<int64_t>(ne00, 32)*std::min<int64_t>(ne01, 32) >= 256 &&
+        nb01 == ggml_type_size(tsrc) && nb00 >= ne01*nb01 && nb0 == ggml_type_size(tdst);
+
+    auto pipeline = use_transpose ?
+        ggml_metal_library_get_pipeline_cpy_transpose(lib, tsrc, tdst) :
+        ggml_metal_library_get_pipeline_cpy(lib, tsrc, tdst);
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
 
@@ -2527,7 +2541,12 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    if (use_transpose) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*33*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 31)/32, (ne01 + 31)/32, ne02*ne03, 32, 8, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    }
 
     return 1;
 }
@@ -2965,6 +2984,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
     if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
+        ggml_metal_tensor_is_aligned(op->src[0]) &&
+        ggml_metal_tensor_is_aligned(op->src[1]) &&
         (
          (
           (
@@ -3264,27 +3285,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     const uint32_t r3 = 1;
     const bool is_tq_weight = (op->src[0]->type == GGML_TYPE_TQ3_1S || op->src[0]->type == GGML_TYPE_TQ4_1S);
 
-    // find the break-even point where the matrix-matrix kernel becomes more efficient compared
-    // to the matrix-vector kernel
-    // ne20 = n_used_experts
-    // ne21 = n_rows (batch size)
-    const int ne21_mm_id_min = is_tq_weight ? 1 : 32;
-
-    // the id map kernel stages ne02*ne20 ids in threadgroup memory - fall back to the
-    // matrix-vector kernel when that does not fit into the device limit
-    const size_t map0_smem = GGML_PAD(2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t), 16);
-
-    if (props_dev->has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21 >= ne21_mm_id_min) &&
-            map0_smem <= props_dev->max_theadgroup_memory_size) {
-        // some Metal matrix data types require aligned pointers
-        // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
-        //switch (op->src[0]->type) {
-        //    case GGML_TYPE_F32:  GGML_ASSERT(nb01 % 16 == 0); break;
-        //    case GGML_TYPE_F16:  GGML_ASSERT(nb01 % 8  == 0); break;
-        //    case GGML_TYPE_BF16: GGML_ASSERT(nb01 % 8  == 0); break;
-        //    default: break;
-        //}
-
+    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm,
+                                        props_dev->max_theadgroup_memory_size)) {
         // extra buffers for intermediate id mapping
         ggml_metal_buffer_id bid_tpe = bid_dst;
         bid_tpe.offs += ggml_nbytes(op);
@@ -5356,6 +5358,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
     bool fused_norm_scale = false;
+    ggml_type add_type = GGML_TYPE_COUNT;
 
     ggml_metal_buffer_id bid_fuse[2] = { bid_src0, bid_src0 };
 
@@ -5384,6 +5387,10 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
                 args.nbf1[i] = fs->nb[1];
                 args.nbf2[i] = fs->nb[2];
                 args.nbf3[i] = fs->nb[3];
+
+                if (fn->op == GGML_OP_ADD) {
+                    add_type = fs->type;
+                }
             }
 
             if (debug_fusion > 1) {
@@ -5425,7 +5432,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = fused_norm_scale ?
         ggml_metal_library_get_pipeline_norm_scale(lib, op) :
-        ggml_metal_library_get_pipeline_norm(lib, op, n_fuse);
+        ggml_metal_library_get_pipeline_norm(lib, op, n_fuse, add_type);
 
     int nth = 32; // SIMD width
 

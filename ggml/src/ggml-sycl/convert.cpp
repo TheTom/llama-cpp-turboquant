@@ -3,7 +3,7 @@
 #include "presets.hpp"
 #include "turbo-quant.hpp"
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel, typename dst_t>
 static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k,
                              const sycl::nd_item<3> &item_ct1) {
     const int64_t i = 2 * (item_ct1.get_local_range(2) * item_ct1.get_group(2) +
@@ -19,14 +19,14 @@ static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ 
     const int64_t y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    dfloat2 v;
+    dfloat2_t<use_fp16> v;
     dequantize_kernel(vx, ib, iqs, v);
 
     y[iybs + iqs + 0] = v.x();
     y[iybs + iqs + y_offset] = v.y();
 }
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel, typename dst_t>
 static void dequantize_block_sycl(const void *__restrict__ vx,
                                   dst_t *__restrict__ y, const int64_t k,
                                   dpct::queue_ptr stream) {
@@ -40,7 +40,7 @@ static void dequantize_block_sycl(const void *__restrict__ vx,
                     sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE),
                 sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
             [=](sycl::nd_item<3> item_ct1) {
-                dequantize_block<qk, qr, dequantize_kernel>(vx, y, k, item_ct1);
+                dequantize_block<use_fp16, qk, qr, dequantize_kernel>(vx, y, k, item_ct1);
             });
     }
 }
@@ -589,7 +589,7 @@ static void dequantize_row_nvfp4_sycl(const void * vx, dst_t * y, const int64_t 
 }
 
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel, typename dst_t>
 static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02,
         const int64_t s01, const int64_t s02, const int64_t s03) {
@@ -612,11 +612,7 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
     const int64_t y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    #ifdef GGML_SYCL_F16
-        sycl::half2 v;
-    #else
-        sycl::float2 v;
-    #endif
+    dfloat2_t<use_fp16> v;
 
     dequantize_kernel(vx, ib, iqs, v);
 
@@ -626,7 +622,7 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
 }
 
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel, typename dst_t>
 static void dequantize_block_nc_sycl(const void *    vx,
                                   dst_t *         y,
                                   const int64_t   ne00,
@@ -643,7 +639,7 @@ static void dequantize_block_nc_sycl(const void *    vx,
                                            sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> item_ct1) {
                              GGML_UNUSED(item_ct1);
-                             dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
+                             dequantize_block_nc<use_fp16, qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
                          });
 }
 template <typename src_t, typename dst_t>
@@ -800,36 +796,36 @@ static bool is_reordered_src0(const ggml_tensor * dst) {
            ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
 }
 
-template <typename dst_t>
+template <bool use_fp16, typename dst_t>
 static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
     switch (type) {
         case GGML_TYPE_Q1_0:
-            return dequantize_block_sycl<QK1_0, QR1_0, dequantize_q1_0, dst_t>;
+            return dequantize_block_sycl<use_fp16, QK1_0, QR1_0, dequantize_q1_0<use_fp16>, dst_t>;
         case GGML_TYPE_Q2_0:
-            return dequantize_block_sycl<QK2_0, QR2_0, dequantize_q2_0, dst_t>;
+            return dequantize_block_sycl<use_fp16, QK2_0, QR2_0, dequantize_q2_0<use_fp16>, dst_t>;
         case GGML_TYPE_Q4_0:
             if (is_reordered_src0(dst)) {
                 return dequantize_row_q4_0_sycl_reorder;
             } else if constexpr (std::is_same_v<dst_t, float>) {
                 return dequantize_row_q4_0_sycl;
             } else {
-                return dequantize_block_sycl<QK4_0, QR4_0, dequantize_q4_0, dst_t>;
+                return dequantize_block_sycl<use_fp16, QK4_0, QR4_0, dequantize_q4_0<use_fp16>, dst_t>;
             }
         case GGML_TYPE_Q4_1:
             if constexpr (std::is_same_v<dst_t, float>) {
                 return dequantize_row_q4_1_sycl;
             } else {
-                return dequantize_block_sycl<QK4_1, QR4_1, dequantize_q4_1, dst_t>;
+                return dequantize_block_sycl<use_fp16, QK4_1, QR4_1, dequantize_q4_1<use_fp16>, dst_t>;
             }
         case GGML_TYPE_Q5_0:
-            return dequantize_block_sycl<QK5_0, QR5_0, dequantize_q5_0, dst_t>;
+            return dequantize_block_sycl<use_fp16, QK5_0, QR5_0, dequantize_q5_0<use_fp16>, dst_t>;
         case GGML_TYPE_Q5_1:
-            return dequantize_block_sycl<QK5_1, QR5_1, dequantize_q5_1, dst_t>;
+            return dequantize_block_sycl<use_fp16, QK5_1, QR5_1, dequantize_q5_1<use_fp16>, dst_t>;
         case GGML_TYPE_Q8_0:
             if (is_reordered_src0(dst)) {
                 return dequantize_row_q8_0_sycl_reorder;
             } else {
-                return dequantize_block_sycl<QK8_0, QR8_0, dequantize_q8_0, dst_t>;
+                return dequantize_block_sycl<use_fp16, QK8_0, QR8_0, dequantize_q8_0<use_fp16>, dst_t>;
             }
         case GGML_TYPE_Q2_K:
             if (is_reordered_src0(dst)) {
@@ -940,101 +936,13 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
 }
 
 to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
-    return ggml_get_dequant_sycl<sycl::half>(type, dst);
+    return g_ggml_sycl_fp16 ? ggml_get_dequant_sycl<true, sycl::half>(type, dst) :
+                              ggml_get_dequant_sycl<false, sycl::half>(type, dst);
 }
 
 to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor *dst) {
-    switch (type) {
-        case GGML_TYPE_Q1_0:
-            return dequantize_block_sycl<QK1_0, QR1_0, dequantize_q1_0>;
-        case GGML_TYPE_Q2_0:
-            return dequantize_block_sycl<QK2_0, QR2_0, dequantize_q2_0>;
-        case GGML_TYPE_Q4_0:
-            if (dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q4_0_sycl_reorder;
-            } else {
-                return dequantize_row_q4_0_sycl;
-            }
-        case GGML_TYPE_Q4_1:
-            return dequantize_row_q4_1_sycl;
-        case GGML_TYPE_Q5_0:
-            return dequantize_block_sycl<QK5_0, QR5_0, dequantize_q5_0>;
-        case GGML_TYPE_Q5_1:
-            return dequantize_block_sycl<QK5_1, QR5_1, dequantize_q5_1>;
-        case GGML_TYPE_Q8_0:
-            if (dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q8_0_sycl_reorder;
-            } else {
-                return dequantize_block_sycl<QK8_0, QR8_0, dequantize_q8_0>;
-            }
-        case GGML_TYPE_Q2_K:
-            return dequantize_row_q2_K_sycl;
-        case GGML_TYPE_Q3_K:
-            if (dst->src[0]->extra && ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q3_K_sycl_reorder;
-            } else {
-                return dequantize_row_q3_K_sycl;
-            }
-        case GGML_TYPE_Q4_K:
-            if (dst->src[0]->extra &&
-                ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q4_K_sycl_reorder;
-            } else {
-                return dequantize_row_q4_K_sycl;
-            }
-        case GGML_TYPE_Q5_K:
-            if (dst->src[0]->extra && ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q5_K_sycl_reorder;
-            } else {
-                return dequantize_row_q5_K_sycl;
-            }
-        case GGML_TYPE_Q6_K:
-            if (dst->src[0]->extra && ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
-                return dequantize_row_q6_K_sycl_reorder;
-            } else {
-                return dequantize_row_q6_K_sycl;
-            }
-        case GGML_TYPE_IQ1_S:
-            return dequantize_row_iq1_s_sycl;
-        case GGML_TYPE_IQ1_M:
-            return dequantize_row_iq1_m_sycl;
-        case GGML_TYPE_IQ2_XXS:
-            return dequantize_row_iq2_xxs_sycl;
-        case GGML_TYPE_IQ2_XS:
-            return dequantize_row_iq2_xs_sycl;
-        case GGML_TYPE_IQ2_S:
-            return dequantize_row_iq2_s_sycl;
-        case GGML_TYPE_IQ3_XXS:
-            return dequantize_row_iq3_xxs_sycl;
-        case GGML_TYPE_IQ3_S:
-            return dequantize_row_iq3_s_sycl;
-        case GGML_TYPE_IQ4_XS:
-            return dequantize_row_iq4_xs_sycl;
-        case GGML_TYPE_IQ4_NL:
-            return dequantize_row_iq4_nl_sycl;
-        case GGML_TYPE_MXFP4:
-            return dequantize_row_mxfp4_sycl;
-        case GGML_TYPE_NVFP4:
-            return dequantize_row_nvfp4_sycl;
-        case GGML_TYPE_TURBO2_0:
-            return dequantize_row_turbo2_0_sycl;
-        case GGML_TYPE_TURBO3_0:
-            return dequantize_row_turbo3_0_sycl;
-        case GGML_TYPE_TURBO4_0:
-            return dequantize_row_turbo4_0_sycl;
-        case GGML_TYPE_F16:
-            return convert_unary_sycl<sycl::half>;
-#ifdef GGML_SYCL_HAS_BF16
-        case GGML_TYPE_BF16:
-            return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
-#endif
-        default:
-            GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
-            return nullptr;
-    }
-    return ggml_get_dequant_sycl<float>(type, dst);
+    return g_ggml_sycl_fp16 ? ggml_get_dequant_sycl<true, float>(type, dst) :
+                              ggml_get_dequant_sycl<false, float>(type, dst);
 }
 
 
@@ -1056,23 +964,29 @@ to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * /*dst*/) {
 to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
-            return convert_unary_nc_sycl<float>;
+            return convert_unary_nc_sycl<float, sycl::half>;
 #ifdef GGML_SYCL_HAS_BF16
         case GGML_TYPE_BF16:
-            return convert_unary_nc_sycl<sycl::ext::oneapi::bfloat16>;
+            return convert_unary_nc_sycl<sycl::ext::oneapi::bfloat16, sycl::half>;
 #endif
         case GGML_TYPE_Q1_0:
-            return dequantize_block_nc_sycl<QK1_0, QR1_0, dequantize_q1_0>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK1_0, QR1_0, dequantize_q1_0<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK1_0, QR1_0, dequantize_q1_0<false>, sycl::half>;
         case GGML_TYPE_Q4_0:
-            return dequantize_block_nc_sycl<QK4_0, QR4_0, dequantize_q4_0>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK4_0, QR4_0, dequantize_q4_0<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK4_0, QR4_0, dequantize_q4_0<false>, sycl::half>;
         case GGML_TYPE_Q4_1:
-            return dequantize_block_nc_sycl<QK4_1, QR4_1, dequantize_q4_1>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK4_1, QR4_1, dequantize_q4_1<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK4_1, QR4_1, dequantize_q4_1<false>, sycl::half>;
         case GGML_TYPE_Q5_0:
-            return dequantize_block_nc_sycl<QK5_0, QR5_0, dequantize_q5_0>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK5_0, QR5_0, dequantize_q5_0<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK5_0, QR5_0, dequantize_q5_0<false>, sycl::half>;
         case GGML_TYPE_Q5_1:
-            return dequantize_block_nc_sycl<QK5_1, QR5_1, dequantize_q5_1>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK5_1, QR5_1, dequantize_q5_1<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK5_1, QR5_1, dequantize_q5_1<false>, sycl::half>;
         case GGML_TYPE_Q8_0:
-            return dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>;
+            return g_ggml_sycl_fp16 ? dequantize_block_nc_sycl<true, QK8_0, QR8_0, dequantize_q8_0<true>, sycl::half> :
+                                      dequantize_block_nc_sycl<false, QK8_0, QR8_0, dequantize_q8_0<false>, sycl::half>;
         case GGML_TYPE_TURBO2_0:
             return dequantize_turbo_nc_sycl<block_turbo2_0, QK_TURBO2>;
         case GGML_TYPE_TURBO3_0:

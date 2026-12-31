@@ -7,6 +7,29 @@
 
 #include <vector>
 
+bool ggml_metal_tensor_is_aligned(const ggml_tensor * t) {
+    size_t align = 1;
+
+    switch (t->type) {
+        case GGML_TYPE_F32:  align = 16; break;
+        case GGML_TYPE_F16:  align = 8;  break;
+        case GGML_TYPE_BF16: align = 8;  break;
+        default: break;
+    }
+
+    if ((uintptr_t) t->data % align != 0) {
+        return false;
+    }
+
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] > 1 && t->nb[i] % align != 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
 // 512 run on the simdgroup kernel and need no threadgroup memory. The wider ones allocate
 // float[N] per threadgroup, so they are only available where that fits.
@@ -41,12 +64,16 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
-bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm, size_t max_threadgroup_memory_size) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
+    const bool is_tq_weight = op->src[0]->type == GGML_TYPE_TQ3_1S || op->src[0]->type == GGML_TYPE_TQ4_1S;
+    const size_t map0_smem = GGML_PAD(2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t), 16);
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= (is_tq_weight ? 1 : 32) &&
+           map0_smem <= max_threadgroup_memory_size;
 }
 
 // the most src1 rows of the few-row MMA kernels
@@ -159,6 +186,8 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
+        ggml_metal_tensor_is_aligned(src0) &&
+        ggml_metal_tensor_is_aligned(src1) &&
         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
@@ -298,7 +327,8 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // the ranges are half-open: ranges that only touch do not intersect
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,

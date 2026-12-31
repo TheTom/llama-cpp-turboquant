@@ -6046,8 +6046,6 @@ static void ggml_compute_forward_soft_max_f32(
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
-    float * wp = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
-
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
 
     // sinks
@@ -6071,36 +6069,67 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                ggml_vec_cpy_f32  (ne00, wp, sp);
-                ggml_vec_scale_f32(ne00, wp, scale);
+                // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
                 if (mp_f32) {
                     if (use_f16) {
+                        // f16 mask: f16->f32 blocks SIMD, keep scalar
+                        // one expression: two statements store dp[i] twice
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                            dp[i] = sp[i]*scale + slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
                         }
                     } else {
-                        for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*mp_f32[i];
+#if defined(GGML_SIMD)
+                        // f32 mask: one vectorized scale + mask pass
+#if defined(__ARM_FEATURE_SVE)
+                        const int f32_epr  = svcntw();
+                        const int f32_arr  = 2;
+                        const int f32_step = f32_epr * f32_arr;
+#else
+                        const int f32_epr  = GGML_F32_EPR;
+                        const int f32_arr  = GGML_F32_ARR;
+                        const int f32_step = GGML_F32_STEP;
+#endif
+                        const int np = (ne00 / f32_step) * f32_step;
+                        const GGML_F32_VEC vscale = GGML_F32_VEC_SET1(scale);
+                        const GGML_F32_VEC vslope = GGML_F32_VEC_SET1(slope);
+                        for (int i = 0; i < np; i += f32_step) {
+                            for (int j = 0; j < f32_arr; j++) {
+                                GGML_F32_VEC va = GGML_F32_VEC_LOAD(sp + i + j*f32_epr);
+                                va = GGML_F32_VEC_MUL(va, vscale);
+                                GGML_F32_VEC vm = GGML_F32_VEC_LOAD(mp_f32 + i + j*f32_epr);
+                                va = GGML_F32_VEC_FMA(va, vm, vslope);
+                                GGML_F32_VEC_STORE(dp + i + j*f32_epr, va);
+                            }
                         }
+                        for (int i = np; i < ne00; ++i) {
+                            dp[i] = sp[i]*scale + slope*mp_f32[i];
+                        }
+#else
+                        for (int i = 0; i < ne00; ++i) {
+                            dp[i] = sp[i]*scale + slope*mp_f32[i];
+                        }
+#endif
                     }
+                } else {
+                    ggml_vec_mad1_f32(ne00, dp, sp, scale, 0.0f);
                 }
 
 #ifndef NDEBUG
                 for (int i = 0; i < ne00; ++i) {
-                    //printf("p[%d] = %f\n", i, p[i]);
-                    assert(!isnan(wp[i]));
+                    assert(!isnan(dp[i]));
                 }
 #endif // NDEBUG
 
                 float max = -INFINITY;
-                ggml_vec_max_f32(ne00, &max, wp);
+                ggml_vec_max_f32(ne00, &max, dp);
 
                 // if we have sinks, make a correction as if they were included in the softmax
                 if (sk) {
                     max = MAX(max, sk[i02]);
                 }
 
-                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
+                // y == x is safe: each output only depends on the scalar max
+                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, dp, max);
                 assert(sum > 0.0);
 
                 if (sk) {
@@ -12976,9 +13005,10 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     GGML_ASSERT(ggml_is_scalar(dst));
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    // TODO: handle transposed/permuted matrices
     const int64_t nc = src0->ne[0];
     const int64_t nr = ggml_nrows(src0);
+    const int64_t ne1 = src0->ne[1];
+    const int64_t ne2 = src0->ne[2];
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -12996,9 +13026,13 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t i1 = ir0; i1 < ir1; ++i1) {
-        const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1]);
-        const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1]);
+    for (int64_t row = ir0; row < ir1; ++row) {
+        const int64_t i1 =  row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 =  row / (ne1 * ne2);
+
+        const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+        const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1] + i2*src1->nb[2] + i3*src1->nb[3]);
 
 #ifndef NDEBUG
         for (int64_t i = 0; i < nc; ++i) {
@@ -13065,18 +13099,19 @@ static void ggml_compute_forward_cross_entropy_loss_back_f32(
     const ggml_tensor * src0f = dst->src[1]; // src0 of forward pass
     const ggml_tensor * src1f = dst->src[2]; // src1 of forward pass
 
-    GGML_ASSERT(ggml_is_contiguous(dst));
-    GGML_ASSERT(ggml_is_contiguous(src0f));
-    GGML_ASSERT(ggml_is_contiguous(src1f));
-    GGML_ASSERT(ggml_is_contiguous(grad));
+    GGML_ASSERT(dst->nb[0]   == ggml_type_size(dst->type));
+    GGML_ASSERT(src0f->nb[0] == ggml_type_size(src0f->type));
+    GGML_ASSERT(src1f->nb[0] == ggml_type_size(src1f->type));
+    GGML_ASSERT(ggml_is_scalar(grad));
     GGML_ASSERT(ggml_are_same_shape(src0f, src1f) && ggml_are_same_shape(src0f, dst));
 
     const int64_t ith = params->ith;
     const int64_t nth = params->nth;
 
-    // TODO: handle transposed/permuted matrices
     const int64_t nc = src0f->ne[0];
     const int64_t nr = ggml_nrows(src0f);
+    const int64_t ne1 = src0f->ne[1];
+    const int64_t ne2 = src0f->ne[2];
 
     // rows per thread
     const int64_t dr = (nr + nth - 1)/nth;
@@ -13087,10 +13122,14 @@ static void ggml_compute_forward_cross_entropy_loss_back_f32(
 
     const float d_by_nr = ((const float *) grad->data)[0] / (float) nr;
 
-    for (int64_t i1 = ir0; i1 < ir1; i1++) {
-        float       * ds0 = (float       *)((char       *) dst->data   + i1*dst->nb[1]);
-        const float * s0  = (const float *)((const char *) src0f->data + i1*src0f->nb[1]);
-        const float * s1  = (const float *)((const char *) src1f->data + i1*src1f->nb[1]);
+    for (int64_t row = ir0; row < ir1; ++row) {
+        const int64_t i1 =  row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 =  row / (ne1 * ne2);
+
+        float       * ds0 = (float       *)((char       *) dst->data   + i1*dst->nb[1]   + i2*dst->nb[2]   + i3*dst->nb[3]);
+        const float * s0  = (const float *)((const char *) src0f->data + i1*src0f->nb[1] + i2*src0f->nb[2] + i3*src0f->nb[3]);
+        const float * s1  = (const float *)((const char *) src1f->data + i1*src1f->nb[1] + i2*src1f->nb[2] + i3*src1f->nb[3]);
 
 #ifndef NDEBUG
         for (int64_t i = 0; i < nc; ++i) {

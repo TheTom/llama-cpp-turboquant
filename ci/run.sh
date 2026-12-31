@@ -38,7 +38,7 @@
 # GG_BUILD_OPENVINO=1 GG_BUILD_LOW_PERF=1 GGML_OPENVINO_DEVICE=CPU bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 # with HRX support
-# GG_BUILD_HRX=1 HRX_SDK_PATH=/path/to/hrx-sdk bash ./ci/run.sh ./tmp/results ./tmp/mnt
+# GG_BUILD_HRX=1 bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 
 if [ -z "$2" ]; then
@@ -105,10 +105,6 @@ fi
 if [ ! -z ${GG_BUILD_HRX} ]; then
     CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_HRX=ON"
 
-    if [ ! -z "${HRX_SDK_PATH}" ]; then
-        export CMAKE_PREFIX_PATH="${HRX_SDK_PATH}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-    fi
-
     # TODO: HRX has no quantized KV cache yet (SET_ROWS into q8_0)
     # TODO: HRX cannot run the sampling ops of test-backend-sampler yet
     CTEST_EXTRA="-E test-llama-context|test-backend-sampler"
@@ -126,7 +122,8 @@ if [ ! -z ${GG_BUILD_SYCL} ]; then
     export ZES_ENABLE_SYSMAN=1
     # to circumvent precision issues on CPY operations
     export SYCL_PROGRAM_COMPILE_OPTIONS="-cl-fp32-correctly-rounded-divide-sqrt"
-    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_F16=ON"
+    export GGML_SYCL_OPT_BY_F16=1 # Enable optimization by using f16 operations in SYCL running time
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx"
 fi
 
 if [ ! -z ${GG_BUILD_VULKAN} ]; then
@@ -235,26 +232,6 @@ function gg_run {
 
 ## ci
 
-# ctest_debug
-
-function gg_run_ctest_debug {
-    cd ${SRC}
-
-    rm -rf build-ci-debug && mkdir build-ci-debug && cd build-ci-debug
-
-    set -e
-
-    # Check required binaries are installed
-    gg_check_build_requirements
-
-    (cmake -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Debug ${CMAKE_EXTRA} .. ) 2>&1 | tee -a $OUT/${ci}-cmake.log
-    (time cmake --build . --config Debug -j$(nproc)) 2>&1 | tee -a $OUT/${ci}-make.log
-
-    (time ctest -C Debug --output-on-failure -L main -E "test-opt|test-llama-archs" ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
-
-    set +e
-}
-
 # ctest_release
 
 function gg_run_ctest_release {
@@ -325,19 +302,6 @@ function gg_get_model {
         echo >&2 "No model found. Can't run gg_run_ctest_with_model."
         exit 1
     fi
-}
-
-function gg_run_ctest_with_model_debug {
-    cd ${SRC}
-
-    local model; model=$(gg_get_model)
-    cd build-ci-debug
-    set -e
-
-    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Debug --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
-
-    set +e
-    cd ..
 }
 
 function gg_run_ctest_with_model_release {
@@ -632,16 +596,10 @@ function gg_run_test_backend_ops {
     set -e
 
     local n_jobs=$(nproc)
-    if [ "${n_jobs}" -gt 2 ]; then
-        n_jobs=2
+    if [ "${n_jobs}" -gt 4 ]; then
+        n_jobs=4
     fi
     local args_extra="-j ${n_jobs}"
-
-    # TODO: MoltenVK bug?
-    #       https://github.com/ggml-org/llama.cpp/actions/runs/34611260059/job/103302413736?pr=28740#step:3:5897
-    if [ ! -z "${GG_BUILD_VULKAN}" ] && [ "$(uname -s)" = "Darwin" ]; then
-        args_extra=""
-    fi
 
     # TODO: OpenVINO GPU plugin crashes (CL_OUT_OF_RESOURCES) with 2 concurrent workers on GPU.
     if [ ! -z "${GG_BUILD_OPENVINO}" ] && [ "${GGML_OPENVINO_DEVICE:-}" = "GPU" ]; then
@@ -668,14 +626,23 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
     rm -rf ${SRC}/models-mnt
     mnt_models=${MNT}/models
     mkdir -p ${mnt_models}
-    ln -sfn ${mnt_models} ${SRC}/models-mnt
+    if [[ $RUNNER_OS == Windows ]]; then
+        # MSYS2 copies directories for ln -s. A junction keeps the model cache shared.
+        MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J models-mnt "$(cygpath -w "$mnt_models")" || exit 1
+        # Native Windows Python installs python.exe in the virtual environment.
+        function python3 { python "$@"; }
+        venv_bin=Scripts
+    else
+        ln -sfn ${mnt_models} ${SRC}/models-mnt
+        venv_bin=bin
+    fi
 
     # Create a fresh python3 venv and enter it
     if ! python3 -m venv "$OUT/venv"; then
         echo "Error: Failed to create Python virtual environment at $OUT/venv."
         exit 1
     fi
-    source "$OUT/venv/bin/activate"
+    source "$OUT/venv/$venv_bin/activate" || exit 1
 
     pip install -r ${SRC}/requirements.txt --disable-pip-version-check
     pip install --editable gguf-py --disable-pip-version-check
@@ -683,7 +650,6 @@ fi
 
 ret=0
 
-test $ret -eq 0 && gg_run ctest_debug
 test $ret -eq 0 && gg_run ctest_release
 
 test $ret -eq 0 && gg_run test_backend_ops
@@ -700,7 +666,6 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
 
     test $ret -eq 0 && gg_run qwen3_0_6b
 
-    test $ret -eq 0 && gg_run ctest_with_model_debug
     test $ret -eq 0 && gg_run ctest_with_model_release
 fi
 

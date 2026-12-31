@@ -62,6 +62,8 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    bool uses_kv_rows() const { return kv_rows_active; }
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -101,6 +103,9 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
+    // see llama_dfly_draft()
+    bool dfly_draft(std::vector<llama_dfly_request> & requests, int32_t n_draft);
+
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
@@ -135,6 +140,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -226,6 +232,12 @@ struct llama_context {
     llama_memory_breakdown memory_breakdown() const;
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+    llama_test_moe_cache_host_info   moe_cache_host_info() const;
+
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // whether this context allows sched_shared_parent, as the parent or as the child
+    bool sched_shareable() const;
 
     //
     // training
@@ -347,7 +359,14 @@ private:
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
-    void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // returns true if auto flash attention was resolved to disabled
+    bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    // build the graph of a dummy ubatch of the specified size, without passing it to the scheduler
+    ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx);
+
+    // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
+    void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -363,6 +382,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool kv_rows_active = false;
 
     // the upstream llama-layer MoE expert cache, null when disabled
     llama_moe_cache_ptr moe_cache;
@@ -418,6 +438,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -492,6 +513,9 @@ private:
 
     bool sched_need_reserve = true;
 
+    // the last result of resolve_act_type(), it is logged again only when it changes
+    std::string act_type_msg;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -541,6 +565,37 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // DFly2 draft context: the target state that its graph reads and the inputs of the next block
+    std::unique_ptr<llama_dfly_inputs> dfly_inputs;
+
+    // checks that the context can be the target of this draft and fills dfly_inputs, throws otherwise
+    void dfly_init(llama_context * target);
+
+    // DFly2 target context: the number of attached drafts and the output rows that a block can start from
+    uint32_t n_dfly = 0;
+
+    // host copy of the output rows of one ubatch
+    struct dfly_rows {
+        std::vector<float> hidden;               // [n_embd, n_outputs]
+        std::vector<std::vector<int32_t>> cells; // per cparams.dfly_layers [top_k, n_outputs], empty below top_k
+    };
+
+    struct dfly_output {
+        std::shared_ptr<dfly_rows> rows;
+        int64_t i;     // row of this output
+        bool selected; // false if the output saw all the cells of its sequence
+    };
+
+    // The verifier can reject a different suffix for each sequence.
+    // Keep the output rows by position until the next draft sees the rolled-back cache.
+    std::map<llama_seq_id, std::map<llama_pos, dfly_output>> dfly_outputs;
+
+    void dfly_capture(const llama_ubatch & ubatch, const llm_graph_result & res);
+
+    // Fills row with the state that a block at pos of the sequence starts from and drops the other rows
+    // of the sequence. Returns false if the cache of the sequence moved on from the captured rows.
+    bool dfly_take(llama_seq_id seq_id, llama_pos pos, llama_dfly_inputs::row & row);
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -558,7 +613,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
 
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
     ggml_context_ptr        ctx_h_nextn_dev;

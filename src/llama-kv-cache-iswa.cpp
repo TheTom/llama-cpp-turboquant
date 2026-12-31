@@ -113,7 +113,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
-            "", false, kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes);
+            "", false, nullptr, nullptr, kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
@@ -122,10 +122,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
-            "", false,
+            "", false, nullptr, nullptr,
             swa_is_full_length ? kv_stream_stage_bytes : 0,
             swa_is_full_length ? kv_stream_phase_arena : nullptr,
             swa_is_full_length ? kv_stream_maximum_pool_bytes : 0);
+
+    if (swa_full) {
+        kv_swa->set_swa_keep_all(true);
+    }
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
