@@ -268,6 +268,9 @@ if (GGML_CPU)
         ARGS --qwen4exp-mtp-shared -s 1)
     llama_test(test-llama-archs NAME test-qwen35-mtp-chain-rewind LABEL "main behavior"
         ARGS --qwen35-mtp-chain-rewind -s 1)
+    # Qwen3's synthetic 64-wide V heads expand to 128 in TurboQuant; q8_0 K also checks the asymmetric gate.
+    llama_test(test-llama-archs NAME test-turbo-padded-v LABEL "main behavior turbo"
+        ARGS -a qwen3 -s 123 --cache-type-k q8_0 --cache-type-v turbo3 -b CPU)
 endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

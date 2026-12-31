@@ -4004,6 +4004,13 @@ ggml_tensor * llm_graph_context::build_attn(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
+    // TurboQuant V heads can be padded in the cache; the output projection uses the original width.
+    // Use the V type for asymmetric K/V caches, and derive the Q head count from cur (fix #78).
+    if (v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 ||
+        v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
+        cur = llama_graph_unpad_v(ctx0, cur, hparams.n_embd_head_v(il), v->ne[0]);
+    }
+
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
     }
