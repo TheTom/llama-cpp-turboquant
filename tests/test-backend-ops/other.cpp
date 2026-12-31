@@ -4767,6 +4767,19 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // Runtime TurboQuant KV types are not in all_types. Exercise their same-type
+    // copy path explicitly, including row views and a different destination shape.
+    for (ggml_type type : {GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0,
+                           GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO6_0}) {
+        const int64_t nk = ggml_blck_size(type);
+        test_cases.emplace_back(new test_cpy(type, type, {nk, 1, 1, 1}));
+        test_cases.emplace_back(new test_cpy(type, type, {2*nk, 2, 3, 1}));
+        test_cases.emplace_back(new test_cpy(type, type, {2*nk, 2, 3, 1}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_cpy(type, type, {2*nk, 2, 3, 1}, {2*nk, 2, 3, 1},
+                                             {0, 0, 0, 0}, {0, 0, 0, 0}, false, {2*nk, 4, 3, 1}));
+        test_cases.emplace_back(new test_cpy(type, type, {2*nk, 2, 3, 1}, {nk, 4, 3, 1}));
+    }
+
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : all_types) {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 4, 4, 4}));
