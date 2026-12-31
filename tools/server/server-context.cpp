@@ -421,6 +421,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    bool state_save_unsupported = false;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -440,8 +441,8 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+    bool prompt_save(server_prompt_cache & prompt_cache) {
+        if (prompt.tokens.size() == 0 || state_save_unsupported) {
             return false;
         }
 
@@ -449,6 +450,12 @@ struct server_slot {
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        if (cur_size_tgt == 0) {
+            SLT_WRN(*this, "%s", "prompt cache disabled: this context cannot save KV cache state\n");
+            state_save_unsupported = true;
+            return false;
+        }
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
