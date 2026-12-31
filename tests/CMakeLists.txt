@@ -263,6 +263,10 @@ llama_build_and_test(test-turbo-innerq-cuda-graph.cpp LABEL "turbo")
 set_tests_properties(test-turbo-innerq-cuda-graph PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_CUDA_GRAPH_DEBUG=1")
 
 llama_build(test-llama-archs.cpp)
+if (GGML_CPU)
+    llama_test(test-llama-archs NAME test-qwen4exp-mtp-shared LABEL "main behavior"
+        ARGS --qwen4exp-mtp-shared -s 1)
+endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

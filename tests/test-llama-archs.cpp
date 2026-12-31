@@ -9,6 +9,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"
 #include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
@@ -198,6 +199,7 @@ static void usage(char ** argv) {
     LOG("  --cache-type-v <type>     V cache type (default: f16)\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --qwen4exp-mtp-shared    Check draft-only MTP shared weights against a CPU target\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2847,6 +2849,103 @@ static int test_hy_v4_flash_dfly(
     return n_failed == 0 ? 0 : 1;
 }
 
+// Synthetic models allocate optional tensors too. Clear pointers to cover the three
+// checkpoint layouts without writing a GGUF file: draft-only shared weights, a private
+// NextN head, and a full export that shares its trunk output mixer.
+static int test_qwen4exp_mtp_shared(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 3);
+    gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.load_mtp = true;
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devices[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    model_params.devices = devices;
+    tensor_data_params tensor_params = { seed, stdev, false };
+
+    llama_model_ptr target(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, model_params));
+    llama_model_ptr draft (llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, model_params));
+    if (!target || !draft || !target->tok_embd || !target->output || !draft->layers.back().nextn.eh_proj ||
+            !draft->layers.back().nextn.embed_tokens || !draft->layers.back().nextn.shared_head_head) {
+        throw std::runtime_error("failed to create Qwen4Exp MTP models with optional NextN weights");
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    llama_context_ptr target_ctx(llama_init_from_model(target.get(), ctx_params));
+    if (!target_ctx) {
+        throw std::runtime_error("failed to create Qwen4Exp target context");
+    }
+
+    auto & nextn = draft->layers.back().nextn;
+    auto * private_embd = nextn.embed_tokens;
+    auto * private_head = nextn.shared_head_head;
+    auto * trunk_embd   = draft->tok_embd;
+    auto * trunk_head   = draft->output;
+    auto * trunk_hc_norm = draft->hc_head_norm;
+    auto * trunk_hc_down = draft->hc_head_down;
+    auto * trunk_hc_up   = draft->hc_head_up;
+
+    // No private embedding/head and no trunk weights: use the target's shared tensors.
+    nextn.embed_tokens     = nullptr;
+    nextn.shared_head_head = nullptr;
+    draft->tok_embd        = nullptr;
+    draft->output          = nullptr;
+    draft->hc_head_norm    = nullptr;
+    draft->hc_head_down    = nullptr;
+    draft->hc_head_up      = nullptr;
+    ctx_params.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+    ctx_params.ctx_other = target_ctx.get();
+    {
+        llama_context_ptr draft_ctx(llama_init_from_model(draft.get(), ctx_params));
+        if (!draft_ctx || llama_get_ctx_other(draft_ctx.get()) != target_ctx.get()) {
+            throw std::runtime_error("Qwen4Exp draft-only MTP context did not use its target weights");
+        }
+    }
+
+    // A checkpoint with private NextN tensors needs no shared token/head tensor in
+    // either model. The target context remains attached but has no fallback tensors.
+    nextn.embed_tokens     = private_embd;
+    nextn.shared_head_head = private_head;
+    auto * target_embd = target->tok_embd;
+    auto * target_head = target->output;
+    target->tok_embd = nullptr;
+    target->output   = nullptr;
+    {
+        llama_context_ptr draft_ctx(llama_init_from_model(draft.get(), ctx_params));
+        if (!draft_ctx) {
+            throw std::runtime_error("Qwen4Exp private NextN head did not load");
+        }
+    }
+    target->tok_embd = target_embd;
+    target->output   = target_head;
+
+    // A full export can share the trunk's HC output mixer and embedding/head weights.
+    draft->tok_embd        = trunk_embd;
+    draft->output          = trunk_head;
+    draft->hc_head_norm    = trunk_hc_norm;
+    draft->hc_head_down    = trunk_hc_down;
+    draft->hc_head_up      = trunk_hc_up;
+    nextn.embed_tokens     = nullptr;
+    nextn.shared_head_head = nullptr;
+    nextn.hc_head_norm     = nullptr;
+    nextn.hc_head_down     = nullptr;
+    nextn.hc_head_up       = nullptr;
+    ctx_params.ctx_other = nullptr;
+    {
+        llama_context_ptr draft_ctx(llama_init_from_model(draft.get(), ctx_params));
+        if (!draft_ctx) {
+            throw std::runtime_error("Qwen4Exp full-export MTP trunk mixer fallback failed");
+        }
+    }
+
+    LOG("Summary: Qwen4Exp MTP shared, private, and trunk-fallback tests passed\n");
+    return 0;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2888,6 +2987,7 @@ int main(int argc, char ** argv) {
     ggml_type type_k = GGML_TYPE_F16;
     ggml_type type_v = GGML_TYPE_F16;
     bool kv_shift = false;
+    bool qwen4exp_mtp_shared = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2989,6 +3089,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--qwen4exp-mtp-shared") == 0) {
+            qwen4exp_mtp_shared = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3009,6 +3111,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (qwen4exp_mtp_shared) {
+            return test_qwen4exp_mtp_shared(seed, stdev);
         }
         const int res_innerq = test_turbo_innerq(arch_filter, seed, stdev, verbosity);
         int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend, type_k, type_v);

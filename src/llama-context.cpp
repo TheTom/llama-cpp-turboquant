@@ -313,6 +313,13 @@ llama_context::llama_context(
         }
     }
 
+    if (model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
+        if (params.ctx_other == nullptr) {
+            throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+        }
+        cparams.ctx_other = params.ctx_other;
+    }
+
     // older DFlash GGUFs for M-RoPE targets have no rope sections
     // NeoX rope == degenerate M-RoPE [n_rot/2, 0, 0, 0], so switch the draft to M-RoPE to follow the target positions
     if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
