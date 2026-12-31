@@ -73,17 +73,26 @@ up to one, as for the other turbo types.
 CUDA flash attention (head dims 128 and 256 after padding, plus 512 for `turbo5`
 and `turbo6` on CUDA but not HIP) covers these K/V pairs in a default build:
 
-- `turbo5` or `turbo6` K with V of the same type, `turbo3`, `turbo4`, `q8_0` or `f16`
-- `turbo6` K with `turbo5` V
-- `q8_0` K with `turbo5` or `turbo6` V (the auto-asymmetric result)
+- any combination of `f16`, `q8_0`, `turbo2`, `turbo3` and `turbo4` for K and V
+- `turbo5` or `turbo6` on one side with `f16`, `q8_0` or any turbo type on the
+  other side
 
-`-DGGML_CUDA_FA_ALL_QUANTS=ON` adds the remaining pairs with `f16`, `q8_0`,
-`turbo2`, `turbo3` and `turbo4`. The fused GQA-packed MMA kernel, the fast path
-for decode at 1-4 tokens per step, covers `turbo5` or `turbo6` K with a `turbo3`
-to `turbo6` V (seven pairs; `turbo5` K with `turbo6` V is not one) in a default
-build, and every pair with a `turbo5` or `turbo6` side and a turbo partner (sixteen)
-with `GGML_CUDA_FA_ALL_QUANTS`, at head dims 128, 256 and, on CUDA, 512.
-`turbo6`/`turbo6` single-token decode at 512 uses the f16 conversion instead.
+`turbo2`, `turbo3` and `turbo4` have vector kernel instances for head dims 64,
+128 and 256; `turbo5` and `turbo6` pack 128 values per block, so their instances
+cover head dims 128 and 256 only. `-DGGML_CUDA_FA_ALL_QUANTS=ON` adds the mixed
+pairs with `q4_0`, `q4_1`, `q5_0`, `q5_1`, `bf16` and `f8_e4m3`. The fused
+GQA-packed MMA decode path covers `turbo5` or `turbo6` K with a `turbo3` to
+`turbo6` V in a default build, except `turbo5` K with `turbo6` V. With
+`GGML_CUDA_FA_ALL_QUANTS`, it covers all turbo pairs with a `turbo5` or
+`turbo6` side. Its supported head dims are 128 and 256, plus 512 on CUDA.
+At 512, `turbo6`/`turbo6` single-token decode uses f16 conversion instead.
+
+A `q8_0` K cache with a turbo V cache is what the auto-asymmetric rule produces
+on models with GQA ratio 6 or more, so that mixed pair needs a vector kernel
+instance on every backend. On CUDA a missing instance is not an error: the
+backend reports the pair as unsupported and the attention falls back to the CPU,
+and over RPC the peer aborts instead, because the RPC backend accepts every op
+without asking the remote device.
 
 ## Model-specific quality
 
