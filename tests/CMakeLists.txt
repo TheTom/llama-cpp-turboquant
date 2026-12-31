@@ -259,7 +259,8 @@ endif()
 
 # TurboQuant InnerQ calibration across CUDA graph replays; 77: no CUDA or HIP device, or no graph was captured
 llama_build_and_test(test-turbo-innerq-cuda-graph.cpp LABEL "turbo")
-set_tests_properties(test-turbo-innerq-cuda-graph PROPERTIES SKIP_RETURN_CODE 77)
+# The test observes graph capture through a debug-only warmup message.
+set_tests_properties(test-turbo-innerq-cuda-graph PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_CUDA_GRAPH_DEBUG=1")
 
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
