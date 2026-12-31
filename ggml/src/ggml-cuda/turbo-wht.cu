@@ -1,4 +1,5 @@
 #include "turbo-quant.cuh"
+#include "common-reduce.cuh"
 #include "turbo-wht.cuh"
 
 // ─── CUDA kernel ──────────────────────────────────────────────────────────────

@@ -6,6 +6,7 @@
  */
 
 #include "mmvq-tq.cuh"
+#include "common-reduce.cuh"
 #include "mmvq.cuh"
 #include "turbo-quant.cuh"
 #include "convert.cuh"

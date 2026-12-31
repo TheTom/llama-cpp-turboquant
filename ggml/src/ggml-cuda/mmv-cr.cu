@@ -1,4 +1,6 @@
 #include "mmv-cr.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 #include "dequantize.cuh"
 
