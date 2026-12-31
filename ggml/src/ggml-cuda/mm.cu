@@ -7,7 +7,6 @@
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
-#include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
