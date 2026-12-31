@@ -5742,6 +5742,10 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         features.push_back({ "FA_QUANTS", GGML_CUDA_FA_QUANTS });
     #endif
 
+    #ifdef GGML_CUDA_FA_ALL_QUANTS
+        features.push_back({ "FA_ALL_QUANTS", "1" });
+    #endif
+
     {
         const auto & info = ggml_cuda_info();
         bool has_fp8 = false;

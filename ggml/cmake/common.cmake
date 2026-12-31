@@ -74,9 +74,15 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         set(FA_COMBINATIONS "")
         foreach (TYPE_V IN LISTS FA_TYPES)
             foreach (TYPE_K IN LISTS FA_TYPES)
+                # The Turbo vector generator omits unsupported mixed pairs.
+                if ((TYPE_K MATCHES "^turbo" OR TYPE_V MATCHES "^turbo") AND
+                        NOT EXISTS "${DIR}/template-instances/fattn-vec-instance-${TYPE_K}-${TYPE_V}.cu")
+                    continue()
+                endif()
                 list(APPEND FA_COMBINATIONS ${TYPE_K}-${TYPE_V})
             endforeach()
         endforeach()
+        add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
     else()
         set(FA_COMBINATIONS f16-f16)
 
