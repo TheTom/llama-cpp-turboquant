@@ -569,6 +569,11 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     if (src0->type != src1->type || !ggml_are_same_shape(src0, src1)) {
         return false;
     }
+    // Quantized dimension 0 is measured in blocks. The prefix walk below counts
+    // elements and would overstate the byte width of a padded quantized row.
+    if (ggml_is_quantized(src0->type)) {
+        return false;
+    }
 
     // grow the contiguous prefix block shared by both tensors
     size_t block_nb = ggml_element_size(src0);
