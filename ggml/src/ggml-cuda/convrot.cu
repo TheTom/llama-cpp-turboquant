@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convrot.cuh"
 #include "mmq.cuh"
 

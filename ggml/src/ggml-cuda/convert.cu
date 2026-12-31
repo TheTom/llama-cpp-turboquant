@@ -3,6 +3,7 @@
 #include "common-fastdiv.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
 #include "turbo-quant.cuh"
