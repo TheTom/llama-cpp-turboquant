@@ -5828,6 +5828,7 @@ static void * ggml_backend_cuda_kv_stream_runtime_new_for_device_impl(
         ggml_backend_cuda_kv_stream_runtime_new(params) :
         ggml_backend_cuda_kv_stream_runtime_new_in_phase_arena(
             phase_arena, maximum_pool_bytes, params);
+}
 
 static void * ggml_backend_cuda_fusion_get(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
