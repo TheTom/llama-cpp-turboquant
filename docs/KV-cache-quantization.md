@@ -129,7 +129,7 @@ disagree, the code wins and both need fixing in the same PR.
 | `GGML_TURBO_MMA_FUSED`          | on      | CUDA: fused MMA flash-attention decode for turbo KV caches at 1-4 tokens per step (Turing and newer). `0` = generic dispatch: VEC for 1-token steps at head dim 128/256 (up to 2 tokens on Ada and newer), otherwise f16 conversion plus MMA-f16 |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable upstream #21038 attention rotation for K / V; needs a quantized type and a head dim that is a multiple of 64 |
 | `LLAMA_ATTN_ROT_K_NROT`         | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |
-| `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
+| `LLAMA_ATTN_ROT_DISABLE`        | `0`     | `1` disables optional K/V cache rotation; model-required DeepSeek lightning-indexer Hadamard rotation remains enabled |
 
 `TURBO_LAYER_ADAPTIVE` is not simply `0`. With the variable unset, Boundary V
 (mode 7) turns on automatically when the V cache type is `turbo2` and the model

@@ -187,7 +187,7 @@ On CUDA, `TQ4_1S` weights are converted to `q8_0` at load time by default (best 
 | `GGML_CUDA_Q8CACHE`                       | unset   | CUDA: `0` disables the per-graph shared q8_1 activation cache in `mmvq` |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable optional upstream attention rotation for K / V (TurboQuant manages its own rotation) |
 | `LLAMA_ATTN_ROT_K_NROT`                   | `64`    | Rotation size for the optional upstream K path (`0` = upstream default) |
-| `LLAMA_ATTN_ROT_DISABLE`                  | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
+| `LLAMA_ATTN_ROT_DISABLE`                  | `0`     | `1` disables optional K/V cache rotation; model-required DeepSeek lightning-indexer Hadamard rotation remains enabled |
 
 This is a summary for users. [docs/KV-cache-quantization.md](docs/KV-cache-quantization.md) is the source of truth for these variables; if the doc and the code ever disagree, the code wins and both need fixing in the same PR.
 
