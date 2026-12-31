@@ -743,7 +743,7 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, cudaStream_t stream) {
+        const int ids_stride, cudaStream_t stream, bool allow_small_k) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
@@ -789,7 +789,8 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
     const bool has_fusion = ggml_cuda_mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 ? ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
+    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 && allow_small_k ?
+        ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
     const ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, k_mode, cc);
     GGML_ASSERT(config.type != GGML_TYPE_COUNT);
     GGML_ASSERT(config.nthreads % warp_size == 0);
@@ -870,14 +871,14 @@ static void ggml_cuda_mmvq_switch_type(
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, cudaStream_t stream) {
+        const int ids_stride, cudaStream_t stream, bool allow_small_k = true) {
 #define CASE(type_)                                                                                                 \
         case (type_):                                                                                               \
             ggml_cuda_mmvq_switch_ncols_dst<(type_)>                                                                \
                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x,          \
                  stride_col_y, stride_col_dst, nchannels_x, nchannels_y, nchannels_dst, stride_channel_x,           \
                  stride_channel_y, stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y,  \
-                 stride_sample_dst, ids_stride, stream);                                                            \
+                 stride_sample_dst, ids_stride, stream, allow_small_k);                                             \
             break
 
     switch (type_x) {
@@ -1360,9 +1361,9 @@ void ggml_cuda_moe_cache_mmv(
         const int64_t s11 = ne10_padded / QK8_1;
         const int64_t s12 = act_rows * s11;
         ggml_cuda_mm_fusion_args_device fusion_local{};
-        mul_mat_vec_q_switch_type(
-            pool, type0, act_q8, ids_dev, fusion_local, dst_dev, n_in,
-            n_out, 1, s01, s12, n_out,
+        ggml_cuda_mmvq_switch_type(
+            pool, type0, act_q8, ids_dev, fusion_local, dst_dev, GGML_TYPE_F32, n_in,
+            n_out, 1, n_out, s01, s12, n_out,
             n_slots, act_rows, n_hits, s02, s11, n_out,
             1, 1, s02*n_slots, s12, n_out*n_hits, n_hits, stream,
             false);
