@@ -1425,6 +1425,7 @@ static void ggml_cuda_moe_cache_mmv_fused_t(
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const float inf = std::numeric_limits<float>::infinity();
     ggml_cuda_mm_fusion_args_device fusion_local{};
+    fusion_local.glu_op = GGML_GLU_OP_SWIGLU;
     if (up_min == -inf && up_max == inf &&
         gate_min == -inf && gate_max == inf) {
         mul_mat_vec_q_moe_launch<type, true, false>(
