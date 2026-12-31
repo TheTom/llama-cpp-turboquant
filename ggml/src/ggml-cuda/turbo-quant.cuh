@@ -13,6 +13,15 @@
 #include <cstdlib>
 #include <cmath>
 
+// TQ3_4S stores two half-block scales in each 32-value sub-block.
+static __device__ __forceinline__ float2 tq3_4s_sub_scales(const block_tq3_4s * __restrict__ sb, const int sub) {
+    const uint2    h = *(const uint2 *) sb;
+    const uint64_t w = ((uint64_t) h.y << 32) | h.x;
+    const float    d = __half2float(sb->d) * (1.0f / 63.0f);
+    const int     sh = 16 + 12*sub;
+    return make_float2(d * (float) ((w >> sh) & 63u), d * (float) ((w >> (sh + 6)) & 63u));
+}
+
 // HIP dropped the deprecated cuda* aliases for the symbol copy API
 #ifdef GGML_USE_HIP
 #define TURBO_MEMCPY_TO_SYMBOL   hipMemcpyToSymbol

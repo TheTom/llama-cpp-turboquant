@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Elementwise "midi-kernel": executes a run of consecutive elementwise ops in registers, so a
 // chain like SIGMOID -> MUL -> ADD -> ADD costs one dispatch and one round trip instead of four

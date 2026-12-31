@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 

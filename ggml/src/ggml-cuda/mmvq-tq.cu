@@ -267,6 +267,10 @@ static __global__ void tq_cache_probe(
         return;
     }
     const int e    = tq_routed_expert(ids, i, n_used, ids_stride);
+    if (e < 0) {
+        hit[i] = 0;
+        return;
+    }
     const int slot = e % n_slots;
 
     if (slot_expert[slot] == e) {
@@ -305,6 +309,10 @@ static __global__ void tq_cache_award(
         return;
     }
     const int e    = tq_routed_expert(ids, i, n_used, ids_stride);
+    if (e < 0) {
+        won[i] = 0;
+        return;
+    }
     const int slot = e % n_slots;
 
     // claim[slot] == -1 means a hit reserved it, so no miss may take it this call
@@ -368,6 +376,9 @@ static __global__ void tq_table_point(
         return;
     }
     const int e = tq_routed_expert(ids, i, n_used, ids_stride);
+    if (e < 0) {
+        return;
+    }
     // a slot if this expert is or is about to be resident, otherwise its home address
     table[e] = won[i] ? (const void *) (slab + (int64_t) (e % n_slots) * nb_expert)
                       : (const void *) (base + (int64_t) e * nb_expert);
@@ -1458,6 +1469,12 @@ static __global__ void mul_mat_tq3_1s_moe(
     const int expert_slot = blockIdx.y;
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
+    if (expert < 0) {
+        if (threadIdx.x == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const int channel_y   = expert_slot % nchannels_y;
 
     const int lane = threadIdx.x;
@@ -1520,6 +1537,12 @@ static __global__ void mul_mat_tq4_1s_scalar_moe(
     const int expert_slot = blockIdx.y;
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
+    if (expert < 0) {
+        if (threadIdx.x == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const int channel_y   = expert_slot % nchannels_y;
 
     const int lane = threadIdx.x;
@@ -1581,6 +1604,12 @@ static __global__ void mul_mat_tq4_1s_dp4a_moe(
     const int expert_slot = blockIdx.y;
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
+    if (expert < 0) {
+        if (lane_in_row == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const int channel_y   = expert_slot % nchannels_y;
 
     const int lane = lane_in_row;
@@ -1661,6 +1690,12 @@ static __global__ void mul_mat_tq3_1s_dp4a_moe(
     const int expert_slot = blockIdx.y;
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
+    if (expert < 0) {
+        if (lane_in_row == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const int channel_y   = expert_slot % nchannels_y;
 
     const int lane = lane_in_row;

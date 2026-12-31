@@ -7,8 +7,8 @@ extern "C" {
 #endif
 
 // HELLO checks major and minor only. Keep the fork's op and type IDs separate
-// from upstream 11.x in both directions, including older upstream clients.
-#define RPC_PROTO_MAJOR_VERSION    (0x80 | 11)
+// from upstream 12.x in both directions, including older upstream clients.
+#define RPC_PROTO_MAJOR_VERSION    (0x80 | 12)
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    1
 
