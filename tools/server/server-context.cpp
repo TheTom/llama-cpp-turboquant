@@ -451,6 +451,7 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
+        // fork: a zero target state means serialization failed, so do not cache it.
         if (cur_size_tgt == 0) {
             SLT_WRN(*this, "%s", "prompt cache disabled: this context cannot save KV cache state\n");
             state_save_unsupported = true;

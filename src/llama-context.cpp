@@ -313,6 +313,7 @@ llama_context::llama_context(
         }
     }
 
+    // fork: draft-only Qwen4Exp checkpoints borrow the target's embedding and output tensors.
     if (model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
         if (params.ctx_other == nullptr) {
             throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
