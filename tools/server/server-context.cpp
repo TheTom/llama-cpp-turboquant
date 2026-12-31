@@ -3289,6 +3289,97 @@ private:
         return n_read;
     }
 
+    // Older fork builds wrote checkpoints beside the slot state as a PKCL v1 sidecar.
+    // Read it only when the slot file has no usable in-file checkpoint appendix.
+    bool load_slot_checkpoints_legacy(const std::string & filepath, server_slot & slot) const {
+        const std::string sidecar = filepath + ".ckpt";
+        std::ifstream ifs(sidecar, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || !ifs.seekg(0)) {
+            return false;
+        }
+
+        size_t n_read = 0;
+        uint32_t magic = 0, version = 0, count = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) ||
+            !ckpt_read(ifs, &version, sizeof(version), n_read) ||
+            !ckpt_read(ifs, &count, sizeof(count), n_read) ||
+            magic != 0x4c434b50 || version != 1 || count > 1024) { // "PKCL"
+            SLT_WRN(slot, "invalid legacy context checkpoint sidecar '%s' - ignored\n", sidecar.c_str());
+            return false;
+        }
+
+        std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
+        for (uint32_t i = 0; i < count; ++i) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            auto & cur = *ckpt;
+            uint64_t n_tgt = 0, n_dft = 0;
+            if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
+                !ckpt_read(ifs, &cur.pos_min, sizeof(cur.pos_min), n_read) ||
+                !ckpt_read(ifs, &cur.pos_max, sizeof(cur.pos_max), n_read) ||
+                !ckpt_read(ifs, &n_tgt, sizeof(n_tgt), n_read) ||
+                !ckpt_read(ifs, &n_dft, sizeof(n_dft), n_read) ||
+                n_read > file_size || n_tgt == 0 || n_tgt > (1ull << 34) || n_dft > (1ull << 34) ||
+                n_tgt > file_size - n_read || n_dft > file_size - n_read - n_tgt ||
+                cur.n_tokens < 0 || cur.n_tokens > slot.prompt.n_tokens() ||
+                cur.pos_min < 0 || cur.pos_max < cur.pos_min) {
+                SLT_WRN(slot, "invalid legacy context checkpoint sidecar '%s' - ignored\n", sidecar.c_str());
+                return false;
+            }
+            cur.data_tgt.resize((size_t) n_tgt);
+            cur.data_dft.resize((size_t) n_dft);
+            if (!ckpt_read(ifs, cur.data_tgt.data(), (size_t) n_tgt, n_read) ||
+                (n_dft > 0 && !ckpt_read(ifs, cur.data_dft.data(), (size_t) n_dft, n_read))) {
+                SLT_WRN(slot, "truncated legacy context checkpoint sidecar '%s' - ignored\n", sidecar.c_str());
+                return false;
+            }
+            checkpoints.push_back(std::move(ckpt));
+            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+                checkpoints.pop_front();
+            }
+        }
+        if (n_read != file_size) {
+            SLT_WRN(slot, "invalid legacy context checkpoint sidecar '%s' - ignored\n", sidecar.c_str());
+            return false;
+        }
+
+        // A sidecar from another draft configuration must not leave unusable draft state in the checkpoints.
+        if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
+            const bool ok = checkpoints.back()->try_load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (!ok) {
+                SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", sidecar.c_str());
+                for (auto & cur : checkpoints) {
+                    cur->clear_dft();
+                }
+            }
+        }
+        slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
+        SLT_INF(slot, "restored %zu legacy context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), sidecar.c_str());
+        return true;
+    }
+
+    // An older slot may have no checkpoint file. Its restored KV can still seed an
+    // exact-continuation checkpoint, without copying unrelated live draft state.
+    void create_restored_tip_checkpoint(server_slot & slot) const {
+        if (params_base.n_ctx_checkpoints <= 0 || slot.prompt.n_tokens() == 0 || !slot.prompt.checkpoints.empty()) {
+            return;
+        }
+        const llama_pos p_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const llama_pos p_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (p_min < 0 || p_max < p_min) {
+            return;
+        }
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->update_pos(slot.prompt.n_tokens(), p_min, p_max);
+        ckpt->update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (ckpt->data_tgt.empty()) {
+            return;
+        }
+        slot.prompt.checkpoints.push_back(std::move(ckpt));
+        SLT_INF(slot, "created a tip checkpoint from restored KV state for slot %d\n", slot.id);
+    }
+
     // the live draft state follows the checkpoints: the full draft context and the speculative state
     // the llama state payload holds the target context only
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
@@ -3714,7 +3805,11 @@ private:
 
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    if (nread_ckpt == 0 && params_base.n_ctx_checkpoints > 0) {
+                        load_slot_checkpoints_legacy(filepath, *slot);
+                    }
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    create_restored_tip_checkpoint(*slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;

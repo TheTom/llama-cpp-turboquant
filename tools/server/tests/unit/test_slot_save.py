@@ -701,6 +701,88 @@ def parse_ckpt_appendix(data):
     return off, ckpts
 
 
+def test_slot_restore_legacy_checkpoint_sidecar(swa_server, tmp_path):
+    server = swa_server
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    base = "The quick brown fox jumps over the lazy dog. " * 20
+    first = base + "The first ending of this story is a happy one."
+    second = base + "But the second ending was different and sad."
+
+    def complete(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "id_slot": 0,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["prompt_n"]
+
+    n_full = complete(first)
+    n_live = complete(second)
+    assert n_live < n_full
+    assert server.make_request("POST", "/slots/0?action=erase").status_code == 200
+    complete(first)
+
+    filename = "ckpt_legacy.bin"
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": filename})
+    assert res.status_code == 200
+    path = os.path.join(server.slot_save_path, filename)
+    with open(path, "rb") as f:
+        data = f.read()
+    off, ckpts = parse_ckpt_appendix(data)
+    assert ckpts
+
+    # Convert the current appendix to the PKCL v1 sidecar written by older fork builds.
+    sidecar = bytearray(struct.pack("=III", 0x4c434b50, 1, len(ckpts)))
+    for start, _, _ in ckpts:
+        n_tokens, pos_min, pos_max = struct.unpack_from("=qii", data, start)
+        pos = start + 16
+        blobs = []
+        for _ in range(3):
+            size = struct.unpack_from("=Q", data, pos)[0]
+            pos += 8
+            blobs.append(data[pos:pos + size])
+            pos += size
+        target, draft, _ = blobs
+        sidecar += struct.pack("=qiiQQ", n_tokens, pos_min, pos_max, len(target), len(draft))
+        sidecar += target + draft
+
+    with open(path, "wb") as f:
+        f.write(data[:off])
+    with open(path + ".ckpt", "wb") as f:
+        f.write(sidecar)
+
+    complete("Unrelated text with no common prefix occupies the slot now.")
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": filename})
+    assert res.status_code == 200
+    assert res.body["n_read"] == off
+    assert complete(second) == n_live
+
+    # A still older save without any sidecar should acquire one tip checkpoint
+    # from its restored KV state, and the next save writes the current format.
+    os.unlink(path + ".ckpt")
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": filename})
+    assert res.status_code == 200
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "ckpt_tip.bin"})
+    assert res.status_code == 200
+    with open(os.path.join(server.slot_save_path, "ckpt_tip.bin"), "rb") as f:
+        _, tip_ckpts = parse_ckpt_appendix(f.read())
+    assert len(tip_ckpts) == 1
+
+    # Reject a corrupt legacy length before allocation and keep the restored slot usable.
+    with open(path + ".ckpt", "wb") as f:
+        f.write(struct.pack("=IIIqiiQQ", 0x4c434b50, 1, 1, 1, 0, 1, 1 << 62, 0))
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": filename})
+    assert res.status_code == 200
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "ckpt_bad_legacy.bin"})
+    assert res.status_code == 200
+    with open(os.path.join(server.slot_save_path, "ckpt_bad_legacy.bin"), "rb") as f:
+        _, fallback_ckpts = parse_ckpt_appendix(f.read())
+    assert len(fallback_ckpts) == 1
+
+
 # a damaged appendix must be ignored, or its checkpoints dropped when they fail to load, without aborting the server
 @pytest.mark.parametrize("damage", ["oversized_blob", "empty_target", "corrupt_state", "many_checkpoints"])
 def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
