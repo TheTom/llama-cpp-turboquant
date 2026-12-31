@@ -1,4 +1,5 @@
 #include "common.h"
+#include "arg.h"
 #include "log.h"
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
@@ -193,6 +194,8 @@ static void usage(char ** argv) {
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+    LOG("  --cache-type-k <type>     K cache type (default: f16)\n");
+    LOG("  --cache-type-v <type>     V cache type (default: f16)\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -1150,7 +1153,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
-        const size_t moe_cache_host_size = 0) {
+        const size_t moe_cache_host_size = 0, const ggml_type type_k = GGML_TYPE_F16, const ggml_type type_v = GGML_TYPE_F16) {
     // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
     llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
 
@@ -1158,6 +1161,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_ctx = 0;
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
+    ctx_params.type_k = type_k;
+    ctx_params.type_v = type_v;
     if (!encode) {
         ctx_params.n_ubatch = 64;
     }
@@ -1335,7 +1340,8 @@ static bool check_causal_attn_toggle(
 
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+        const ggml_type type_k, const ggml_type type_v) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
     const uint32_t n_draft_max = 2;
@@ -1346,6 +1352,8 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
+    ctx_params.type_k          = type_k;
+    ctx_params.type_v          = type_v;
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
@@ -1612,7 +1620,8 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
-static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity,
+        const char * target_backend, const ggml_type type_k, const ggml_type type_v) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1790,13 +1799,25 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char nmse_str[12] = {0};
                 char mixed_str[12] = {0};
 
+                const bool turbo_cache = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
+                                         type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 ||
+                                         type_k == GGML_TYPE_TURBO6_0 || type_v == GGML_TYPE_TURBO2_0 ||
+                                         type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0 ||
+                                         type_v == GGML_TYPE_TURBO5_0 || type_v == GGML_TYPE_TURBO6_0;
+                const bool turbo_dev = dc.devs.empty() ||
+                    ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                    ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+                    (ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                     strcmp(ggml_backend_dev_name(dc.devs[0]), "CPU") == 0);
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
-                    (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0]));
+                    (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0])) ||
+                    (turbo_cache && !turbo_dev);
                 bool test_executed = false;
                 bool test_ok = true;
                 if (!skip) {
                     if (logits_cpu.empty()) {
-                        model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode,
+                                nullptr, 0, 0.0f, 0, type_k, type_v);
                         if (arch == LLM_ARCH_GLM_LOOP) {
                             GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
                             GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
@@ -1805,7 +1826,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size, type_k, type_v);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1881,7 +1903,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                  arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev, type_k, type_v);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
@@ -1902,7 +1924,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode,
+                                    overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size, type_k, type_v);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -2862,6 +2885,8 @@ int main(int argc, char ** argv) {
     float stdev = 0.1f;
     std::string out;
     const char * target_backend = nullptr;
+    ggml_type type_k = GGML_TYPE_F16;
+    ggml_type type_v = GGML_TYPE_F16;
     bool kv_shift = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -2930,6 +2955,28 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--cache-type-k") == 0) {
+            if (i + 1 < argc) {
+                type_k = common_parse_kv_cache_type(argv[++i]);
+                if (type_k == GGML_TYPE_COUNT) {
+                    LOG_ERR("%s: invalid K cache type: %s\n", __func__, argv[i]);
+                    return 1;
+                }
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--cache-type-v") == 0) {
+            if (i + 1 < argc) {
+                type_v = common_parse_kv_cache_type(argv[++i]);
+                if (type_v == GGML_TYPE_COUNT) {
+                    LOG_ERR("%s: invalid V cache type: %s\n", __func__, argv[i]);
+                    return 1;
+                }
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--rpc") == 0) {
             if (i + 1 < argc) {
                 // must precede -b so that the RPC devices can be selected by name
@@ -2964,7 +3011,7 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int res_innerq = test_turbo_innerq(arch_filter, seed, stdev, verbosity);
-        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend, type_k, type_v);
         if (res_innerq != 0) {
             return res_innerq;
         }
