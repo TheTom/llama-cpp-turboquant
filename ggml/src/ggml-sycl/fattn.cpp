@@ -183,7 +183,7 @@ enum best_fattn_kernel {
 };
 
 
-static bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
+static constexpr bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
@@ -198,10 +198,22 @@ static bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
             return true;
+#ifdef GGML_SYCL_TURBO_QUANT
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
+            return true;
+#endif // GGML_SYCL_TURBO_QUANT
         default:
             return false;
     }
 }
+
+#ifdef GGML_SYCL_TURBO_QUANT
+static_assert(ggml_sycl_fattn_kv_type_supported(GGML_TYPE_TURBO2_0));
+static_assert(ggml_sycl_fattn_kv_type_supported(GGML_TYPE_TURBO3_0));
+static_assert(ggml_sycl_fattn_kv_type_supported(GGML_TYPE_TURBO4_0));
+#endif // GGML_SYCL_TURBO_QUANT
 
 static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef SYCL_FLASH_ATTN
