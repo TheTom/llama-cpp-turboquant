@@ -266,6 +266,8 @@ llama_build(test-llama-archs.cpp)
 if (GGML_CPU)
     llama_test(test-llama-archs NAME test-qwen4exp-mtp-shared LABEL "main behavior"
         ARGS --qwen4exp-mtp-shared -s 1)
+    llama_test(test-llama-archs NAME test-qwen35-mtp-chain-rewind LABEL "main behavior"
+        ARGS --qwen35-mtp-chain-rewind -s 1)
 endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

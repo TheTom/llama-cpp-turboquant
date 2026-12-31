@@ -2493,6 +2493,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.set_embd_state(idx, { state, 1, (size_t) n_embd });
         }
 
+        // fork: a repeated or rewound chain can overlap rejected draft KV; the new batch owns that region.
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, seq_one);
+        if (pos_max_pre >= dp.pos0) {
+            SPC_WRN("stale draft KV for seq %d before chain decode: pos_max %d >= batch start %d, trimming\n",
+                    (int) seq_one, (int) pos_max_pre, (int) dp.pos0);
+        }
+        if (!llama_memory_seq_rm(mem_dft, seq_one, dp.pos0, -1)) {
+            SPC_ERR("failed to trim draft memory for sequence %d before chain decode\n", (int) seq_one);
+            return;
+        }
+
         // the chain decode depends on the in-graph chained sampling that writes
         // [token, prob] pairs to the logits buffer
         llama_set_mtp_chain(ctx_dft, true);

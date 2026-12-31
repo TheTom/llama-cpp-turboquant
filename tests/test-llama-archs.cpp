@@ -1,4 +1,5 @@
 #include "common.h"
+#include "speculative.h"
 #include "arg.h"
 #include "log.h"
 #include "ggml-backend.h"
@@ -200,6 +201,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --qwen4exp-mtp-shared    Check draft-only MTP shared weights against a CPU target\n");
+    LOG("  --qwen35-mtp-chain-rewind  Check repeated chained MTP drafts against a CPU target\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2946,6 +2948,78 @@ static int test_qwen4exp_mtp_shared(const size_t seed, const float stdev) {
     return 0;
 }
 
+static int test_qwen35_mtp_chain_rewind(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN35, false, 3);
+    gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_QWEN35, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.load_mtp = true;
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devices[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    model_params.devices = devices;
+    tensor_data_params tensor_params = { seed, stdev, false };
+
+    llama_model_ptr target(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, model_params));
+    llama_model_ptr draft (llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, model_params));
+    if (!target || !draft || !llama_model_supports_mtp_chain(draft.get())) {
+        throw std::runtime_error("failed to create chained MTP models");
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 64;
+    ctx_params.n_batch         = 64;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    llama_context_ptr target_ctx(llama_init_from_model(target.get(), ctx_params));
+    ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    llama_context_ptr draft_ctx(llama_init_from_model(draft.get(), ctx_params));
+    if (!target_ctx || !draft_ctx) {
+        throw std::runtime_error("failed to create chained MTP contexts");
+    }
+
+    common_params_speculative params;
+    params.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.draft.ctx_tgt = target_ctx.get();
+    params.draft.ctx_dft = draft_ctx.get();
+    params.draft.n_max   = 3;
+    params.draft.chain   = true;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+
+    common_batch prompt(target_ctx.get());
+    const llama_tokens tokens = { 1, 2, 3 };
+    for (int32_t pos = 0; pos < (int32_t) tokens.size(); ++pos) {
+        prompt.add(tokens[pos], pos, 0, true);
+    }
+    if (llama_process(target_ctx.get(), LLAMA_PROCESS_TYPE_DECODE, prompt.get()) != 0 ||
+            !common_speculative_process(spec.get(), prompt)) {
+        throw std::runtime_error("failed to process chained MTP prompt");
+    }
+
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.result  = &result;
+    dp.pos0    = 3;
+    dp.id_last = tokens.back();
+    dp.prompt  = &tokens;
+    dp.drafting = true;
+    common_speculative_draft(spec.get());
+    if (result.size() != 3 || llama_memory_seq_pos_max(llama_get_memory(draft_ctx.get()), 0) != 5) {
+        throw std::runtime_error("initial chained MTP draft failed");
+    }
+    const llama_tokens first = result;
+
+    result.clear();
+    dp.drafting = true;
+    common_speculative_draft(spec.get());
+    if (result != first || llama_memory_seq_pos_max(llama_get_memory(draft_ctx.get()), 0) != 5) {
+        throw std::runtime_error("repeated chained MTP draft changed after reusing draft positions");
+    }
+
+    LOG("Summary: repeated Qwen3.5 chained MTP draft passed\n");
+    return 0;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2988,6 +3062,7 @@ int main(int argc, char ** argv) {
     ggml_type type_v = GGML_TYPE_F16;
     bool kv_shift = false;
     bool qwen4exp_mtp_shared = false;
+    bool qwen35_mtp_chain_rewind = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3091,6 +3166,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--qwen4exp-mtp-shared") == 0) {
             qwen4exp_mtp_shared = true;
+        } else if (strcmp(argv[i], "--qwen35-mtp-chain-rewind") == 0) {
+            qwen35_mtp_chain_rewind = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3114,6 +3191,9 @@ int main(int argc, char ** argv) {
         }
         if (qwen4exp_mtp_shared) {
             return test_qwen4exp_mtp_shared(seed, stdev);
+        }
+        if (qwen35_mtp_chain_rewind) {
+            return test_qwen35_mtp_chain_rewind(seed, stdev);
         }
         const int res_innerq = test_turbo_innerq(arch_filter, seed, stdev, verbosity);
         int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend, type_k, type_v);
