@@ -1,21 +1,64 @@
-file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}"   HEXAGON_SDK_ROOT)
+set(TARGET_NAME ggml-hexagon)
+
+set(HEXAGON_HOST_SOURCES
+    ggml-hexagon.cpp
+    htp-common.h
+    htp-kparams.cpp
+    htp-kparams.h
+    htp-opnode.cpp
+    htp-opnode.h
+    htp-fusion.cpp
+    htp-fusion.h
+    htp-lower.cpp
+    htp-lower.h
+    htp-repack.cpp
+    htp-repack.h
+    htp-drv.h
+    ../../include/ggml-hexagon.h)
+
+if (GGML_HEXAGON_STUB)
+    message(STATUS "hexagon: building with stubbed HTP/FastRPC (no Hexagon SDK)")
+
+    ggml_add_backend_library(${TARGET_NAME}
+        ${HEXAGON_HOST_SOURCES}
+        stub/htp-drv-stub.cpp)
+
+    target_include_directories(${TARGET_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/stub
+        ${CMAKE_CURRENT_SOURCE_DIR}/htp)
+    return()
+endif()
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if (NOT HEXAGON_SDK_ROOT)
+    set(HEXAGON_SDK_ROOT "$ENV{HEXAGON_SDK_ROOT}")
+endif()
+if (NOT HEXAGON_TOOLS_ROOT)
+    set(HEXAGON_TOOLS_ROOT "$ENV{HEXAGON_TOOLS_ROOT}")
+endif()
+set(HEXAGON_TOOLCHAIN_ARGS validate "--sdk-root=${HEXAGON_SDK_ROOT}" "--tools-root=${HEXAGON_TOOLS_ROOT}")
+if (CMAKE_SYSTEM_NAME STREQUAL "Android")
+    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target android "--ndk-root=${CMAKE_ANDROID_NDK}")
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target windows)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target linux)
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py" ${HEXAGON_TOOLCHAIN_ARGS}
+    RESULT_VARIABLE HEXAGON_TOOLCHAIN_STATUS OUTPUT_VARIABLE HEXAGON_TOOLCHAIN_PATHS
+    ERROR_VARIABLE HEXAGON_TOOLCHAIN_ERROR OUTPUT_STRIP_TRAILING_WHITESPACE)
+if (NOT HEXAGON_TOOLCHAIN_STATUS EQUAL 0)
+    message(FATAL_ERROR "Hexagon toolchain validation failed: ${HEXAGON_TOOLCHAIN_ERROR}")
+endif()
+string(JSON HEXAGON_SDK_ROOT GET "${HEXAGON_TOOLCHAIN_PATHS}" HEXAGON_SDK_ROOT)
+string(JSON HEXAGON_TOOLS_ROOT GET "${HEXAGON_TOOLCHAIN_PATHS}" HEXAGON_TOOLS_ROOT)
+file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}" HEXAGON_SDK_ROOT)
 file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
-
-if (NOT IS_DIRECTORY "${HEXAGON_SDK_ROOT}")
-    message(FATAL_ERROR "Make sure HEXAGON_SDK_ROOT point to the correct Hexagon SDK installation.")
-endif()
-
-if (NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
-    message("Try to read HEXAGON_TOOLS_ROOT from hexagon_sdk.json")
-    file(READ "${HEXAGON_SDK_ROOT}/hexagon_sdk.json" HEXAGON_SDK_CONFIG_PATH)
-    string(JSON HEXAGON_TOOLS_PATH GET ${HEXAGON_SDK_CONFIG_PATH} "root" "tools" "info" 0 "path")
-    message("Found HEXAGON_TOOLS_PATH: ${HEXAGON_TOOLS_PATH}")
-    set(HEXAGON_TOOLS_ROOT "${HEXAGON_SDK_ROOT}/${HEXAGON_TOOLS_PATH}")
-    file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
-    if (NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
-        message(FATAL_ERROR "Make sure HEXAGON_TOOLS_ROOT point to the correct Hexagon SDK installation.")
-    endif()
-endif()
+message(STATUS "hexagon: toolchain manifest ${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json")
 
 message(STATUS "hexagon: using ${HEXAGON_SDK_ROOT} and ${HEXAGON_TOOLS_ROOT} for building libggml-htp skels")
 
@@ -23,6 +66,7 @@ include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(ExternalProject)
 
 option(GGML_HEXAGON_HTP_DEBUG  "ggml-hexagon: enable HTP debug output" OFF)
+set(GGML_HEXAGON_HTP_BUILD_TYPE "Release" CACHE STRING "ggml-hexagon: HTP skel build type (Release, RelWithDebInfo, Debug)")
 set(GGML_HEXAGON_HTP_CERT  "$ENV{HEXAGON_HTP_CERT}" CACHE PATH "ggml-hexagon: enable HTP library signing using certificate")
 
 add_library(htp_iface OBJECT
@@ -31,10 +75,11 @@ add_library(htp_iface OBJECT
 set_target_properties(htp_iface PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(htp_iface PUBLIC
     ${HEXAGON_SDK_ROOT}/incs
-    ${HEXAGON_SDK_ROOT}/incs/stddef
     ${HEXAGON_SDK_ROOT}/utils/examples
     ${CMAKE_CURRENT_SOURCE_DIR}/htp
     ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(htp_iface PRIVATE
+    ${HEXAGON_SDK_ROOT}/incs/stddef)
 
 build_idl(htp/htp_iface.idl htp_iface)
 
@@ -46,40 +91,47 @@ else()
     target_link_options(htp_iface PUBLIC -ldl)
 endif()
 
-set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
-    ggml-hexagon.cpp
+    ${HEXAGON_HOST_SOURCES}
     htp-drv.cpp
-    htp-drv.h
-    libdl.h
-    ../../include/ggml-hexagon.h)
+    libdl.h)
+
+if (WIN32)
+    # some clang-cl drivers do not predefine ARM64 macros for winnt.h
+    target_compile_definitions(${TARGET_NAME} PRIVATE _M_ARM64=1 _ARM64_=1)
+endif()
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${HEXAGON_SDK_ROOT}/incs/stddef)
 
 # Build HTP skels
 set(HTP_SKELS)
+set(HTP_PROJECTS)
 function(build_htp_skel V)
     ExternalProject_Add(htp-${V}
         SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/htp BUILD_ALWAYS ON
-        BUILD_BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so
         CMAKE_ARGS
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=${GGML_HEXAGON_HTP_BUILD_TYPE}
             -DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_SOURCE_DIR}/htp/cmake-toolchain.cmake
             -DCMAKE_INSTALL_LIBDIR=${CMAKE_CURRENT_BINARY_DIR}
             -DHEXAGON_SDK_ROOT=${HEXAGON_SDK_ROOT}
             -DHEXAGON_TOOLS_ROOT=${HEXAGON_TOOLS_ROOT}
             -DHEXAGON_HTP_DEBUG=${GGML_HEXAGON_HTP_DEBUG}
             -DDSP_VERSION=${V}
-            -DPREBUILT_LIB_DIR="toolv19_${V}")
+            -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
+            -DPREBUILT_LIB_DIR="toolv21_${V}")
     list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
+    list(APPEND HTP_PROJECTS htp-${V})
     set(HTP_SKELS ${HTP_SKELS} PARENT_SCOPE)
+    set(HTP_PROJECTS ${HTP_PROJECTS} PARENT_SCOPE)
 endfunction()
 
 build_htp_skel(v73)
 build_htp_skel(v75)
 build_htp_skel(v79)
 build_htp_skel(v81)
+build_htp_skel(v85)
 
 # Install Hexagon skels required at runtime
 install(FILES ${HTP_SKELS} TYPE LIB)
@@ -100,7 +152,7 @@ if (CMAKE_SYSTEM_NAME MATCHES Windows AND GGML_HEXAGON_HTP_CERT)
     set(LIBGGML_HTP_CAT ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp.cat)
     add_custom_target(libggml-htp-cat
         BYPRODUCTS ${LIBGGML_HTP_CAT}
-        DEPENDS libggml-htp.inf ${HTP_SKELS}
+        DEPENDS libggml-htp.inf ${HTP_PROJECTS}
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/libggml-htp.inf ${CMAKE_CURRENT_BINARY_DIR}
         COMMAND ${INF2CAT} /driver:${CMAKE_CURRENT_BINARY_DIR} /os:10_25H2_ARM64
         COMMAND ${SIGNTOOL} sign /fd sha256 /f ${GGML_HEXAGON_HTP_CERT} ${LIBGGML_HTP_CAT}

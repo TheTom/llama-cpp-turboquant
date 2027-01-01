@@ -13,6 +13,24 @@
 #include <cstdlib>
 #include <cmath>
 
+// TQ3_4S stores two half-block scales in each 32-value sub-block.
+static __device__ __forceinline__ float2 tq3_4s_sub_scales(const block_tq3_4s * __restrict__ sb, const int sub) {
+    const uint2    h = *(const uint2 *) sb;
+    const uint64_t w = ((uint64_t) h.y << 32) | h.x;
+    const float    d = __half2float(sb->d) * (1.0f / 63.0f);
+    const int     sh = 16 + 12*sub;
+    return make_float2(d * (float) ((w >> sh) & 63u), d * (float) ((w >> (sh + 6)) & 63u));
+}
+
+// HIP dropped the deprecated cuda* aliases for the symbol copy API
+#ifdef GGML_USE_HIP
+#define TURBO_MEMCPY_TO_SYMBOL   hipMemcpyToSymbol
+#define TURBO_MEMCPY_FROM_SYMBOL hipMemcpyFromSymbol
+#else
+#define TURBO_MEMCPY_TO_SYMBOL   cudaMemcpyToSymbol
+#define TURBO_MEMCPY_FROM_SYMBOL cudaMemcpyFromSymbol
+#endif
+
 // ---- Quantization ratios for dequantize_block template ----
 #define QR_TURBO3 1  // Each dequantize call produces 2 consecutive elements (like q8_0)
 #define QR_TURBO2 1  // Each dequantize call produces 2 consecutive elements (like q8_0)
@@ -189,9 +207,9 @@ static void turbo_innerq_init(void) {
     // Zero accumulators and set calibrating flag on device
     float zeros[INNERQ_MAX_CHANNELS] = {0};
     int zero = 0, one = 1;
-    CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_sq_accum, zeros, sizeof(zeros)));
-    CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_count, &zero, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_calibrating, &one, sizeof(int)));
+    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_sq_accum, zeros, sizeof(zeros)));
+    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_count, &zero, sizeof(int)));
+    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &one, sizeof(int)));
 
     GGML_LOG_INFO("%s: InnerQ calibration started (target=%d tokens, strength=%.2f)\n",
                    __func__, innerq_target_tokens, innerq_strength);
@@ -202,14 +220,14 @@ static void turbo_innerq_finalize(int group_size) {
     // Read accumulators from device
     float sq_accum[INNERQ_MAX_CHANNELS];
     int count = 0;
-    CUDA_CHECK(cudaMemcpyFromSymbol(sq_accum, d_innerq_sq_accum, group_size * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyFromSymbol(&count, d_innerq_count, sizeof(int)));
+    CUDA_CHECK(TURBO_MEMCPY_FROM_SYMBOL(sq_accum, d_innerq_sq_accum, group_size * sizeof(float)));
+    CUDA_CHECK(TURBO_MEMCPY_FROM_SYMBOL(&count, d_innerq_count, sizeof(int)));
 
     if (count <= 0) {
         GGML_LOG_WARN("%s: InnerQ calibration got 0 tokens, disabling\n", __func__);
         innerq_enabled = 0;
         int zero = 0;
-        CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_calibrating, &zero, sizeof(int)));
+        CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &zero, sizeof(int)));
         return;
     }
 
@@ -241,13 +259,13 @@ static void turbo_innerq_finalize(int group_size) {
                        __func__, max_ratio);
         innerq_enabled = 0;
         int zero = 0;
-        CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_calibrating, &zero, sizeof(int)));
+        CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &zero, sizeof(int)));
         return;
     }
 
     // Stop calibrating
     int zero = 0;
-    CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_calibrating, &zero, sizeof(int)));
+    CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &zero, sizeof(int)));
 
     innerq_enabled = 2;  // final
 
@@ -302,7 +320,7 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00, cudaStream
                            __func__, (long long)ne00, group_size);
             innerq_enabled = 0;
             int zero = 0;
-            CUDA_CHECK(cudaMemcpyToSymbol(d_innerq_calibrating, &zero, sizeof(int)));
+            CUDA_CHECK(TURBO_MEMCPY_TO_SYMBOL(d_innerq_calibrating, &zero, sizeof(int)));
         }
         return;
     }
@@ -313,7 +331,7 @@ static void turbo_innerq_check_finalize(int group_size, int64_t ne00, cudaStream
         // stream: wait here, so that every kernel launched so far has added all of its rows
         CUDA_CHECK(cudaStreamSynchronize(stream));
         int count = 0;
-        CUDA_CHECK(cudaMemcpyFromSymbol(&count, d_innerq_count, sizeof(int)));
+        CUDA_CHECK(TURBO_MEMCPY_FROM_SYMBOL(&count, d_innerq_count, sizeof(int)));
         if (count >= innerq_target_tokens) {
             turbo_innerq_finalize(group_size);
         }

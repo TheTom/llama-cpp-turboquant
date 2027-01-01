@@ -37,6 +37,14 @@ fn op(a: f32, b: f32) -> f32 {
     return out_glu;
 }
 #endif
+#ifdef OP_SWIGLU_CLAMP
+fn op(a: DataType, b: DataType) -> DataType {
+    let limit = DataType(params.limit);
+    let gate = min(a, limit);
+    let up = clamp(b, -limit, limit);
+    return gate / (1.0 + exp(-gate)) * up;
+}
+#endif
 #ifdef OP_GEGLU_ERF
 const p_erf: DataType = 0.3275911;
 const a1_erf: DataType = 0.254829592;
@@ -132,11 +140,16 @@ fn b_value(base: u32) -> DataType {
 @group(0) @binding(1)
 var<storage, read_write> src1: array<DataType>;
 
+#if defined(INPLACE) || defined(OVERLAP)
+@group(0) @binding(2)
+var<uniform> params: Params;
+#else
 @group(0) @binding(2)
 var<storage, read_write> dst: array<DataType>;
 
 @group(0) @binding(3)
 var<uniform> params: Params;
+#endif
 
 fn a_value(base: u32) -> DataType {
     return src0[base];
@@ -149,12 +162,15 @@ fn b_value(base: u32) -> DataType {
 #endif
 
 @compute @workgroup_size(WG_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.ne) {
+fn main(@builtin(num_workgroups) num_wg: vec3<u32>,
+        @builtin(global_invocation_id) gid: vec3<u32>) {
+
+    let gid_i = gid.x + (num_wg.x * u32(WG_SIZE)) * gid.y;
+    if (gid_i >= params.ne) {
         return;
     }
 
-    var i = gid.x;
+    var i = gid_i;
     let i3 = i / (params.ne2 * params.ne1 * params.ne0);
     i = i % (params.ne2 * params.ne1 * params.ne0);
     let i2 = i / (params.ne1 * params.ne0);
@@ -166,5 +182,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i_b = params.offset_src1 + i3 * params.stride_src13 + i2 * params.stride_src12 + i1 * params.stride_src11 + i0;
     let i_dst = params.offset_dst + i3 * params.stride_dst3 + i2 * params.stride_dst2 + i1 * params.stride_dst1 + i0;
 
-    dst[i_dst] = op(a_value(i_a), b_value(i_b));
+    let result = op(a_value(i_a), b_value(i_b));
+#ifdef INPLACE
+    src0[i_a] = result;
+#elif defined(OVERLAP)
+    src1[i_b] = result;
+#else
+    dst[i_dst] = result;
+#endif
 }

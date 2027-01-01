@@ -5,13 +5,15 @@ import requests
 
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 
 def get_test_image_base64() -> str:
     """Get a test image in base64 format"""
     # Use the same test image as test_vision_api.py
-    IMG_URL = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+    IMG_URL = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
     response = requests.get(IMG_URL)
     response.raise_for_status()
     return base64.b64encode(response.content).decode("utf-8")
@@ -21,7 +23,6 @@ def create_server():
     global server
     server = ServerPreset.tinyllama2()
     server.model_alias = "tinyllama-2-anthropic"
-    server.server_port = 8082
     server.n_slots = 1
     server.n_ctx = 8192
     server.n_batch = 2048
@@ -34,10 +35,62 @@ def vision_server():
     server = ServerPreset.tinygemma3()
     server.offline = False  # Allow downloading the model
     server.model_alias = "tinygemma3-anthropic"
-    server.server_port = 8083  # Different port to avoid conflicts
     server.n_slots = 1
     return server
 
+
+@pytest.fixture
+def tool_server():
+    """Separate fixture for tool tests that require a model which actually calls tools"""
+    global server
+    server = ServerPreset.small_test()
+    server.n_slots = 1
+    return server
+
+
+def assert_anthropic_stream_valid(events: list[dict]) -> dict:
+    assert len(events) >= 3 and [events[0].get("type"), events[-2].get("type"), events[-1].get("type")] == ["message_start", "message_delta", "message_stop"], events
+    counts = {"message_start": 0, "message_delta": 0, "message_stop": 0}
+    blk, prev_sig, stop_reason, content, block_types, seen_ids = None, False, None, [], [], set()
+    for ev in events:
+        t, cur_sig = ev.get("type"), False
+        if t in counts:
+            assert blk is None, f"Block still open at {t}: {blk}"
+            counts[t] += 1
+            stop_reason = ev["delta"]["stop_reason"] if t == "message_delta" else stop_reason
+        elif t == "content_block_start":
+            cb = ev["content_block"]
+            assert counts["message_start"] == 1 and counts["message_delta"] == 0 and blk is None and ev["index"] == len(block_types) and cb["type"] in ("thinking", "text", "tool_use"), ev
+            blk = {"type": cb["type"], "index": len(block_types), "text": "", "sig": "", "signed": False, "id": cb.get("id", ""), "name": cb.get("name", "")}
+            block_types.append(cb["type"])
+            assert cb["type"] != "tool_use" or (blk["id"] and blk["id"] not in seen_ids and blk["name"]), ev
+            seen_ids.update([blk["id"]] if cb["type"] == "tool_use" else [])
+        elif t == "content_block_delta":
+            assert blk is not None and ev["index"] == blk["index"], ev
+            d, dt = ev["delta"], ev["delta"]["type"]
+            if blk["type"] == "thinking" and dt == "signature_delta":
+                assert not blk["signed"], ev
+                blk["signed"], cur_sig, blk["sig"] = True, True, blk["sig"] + d["signature"]
+            else:
+                assert (blk["type"], dt) in (("thinking", "thinking_delta"), ("text", "text_delta"), ("tool_use", "input_json_delta")) and not blk["signed"], ev
+                blk["text"] += d["partial_json" if dt == "input_json_delta" else blk["type"]]
+        elif t == "content_block_stop":
+            assert blk is not None and ev["index"] == blk["index"] and (blk["type"] != "thinking" or (blk["signed"] and prev_sig)), ev
+            content.append({"type": "thinking", "thinking": blk["text"], "signature": blk["sig"]} if blk["type"] == "thinking" else {"type": "text", "text": blk["text"]} if blk["type"] == "text" else {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": json.loads(blk["text"]) if blk["text"] else {}})
+            blk = None
+        else:
+            raise AssertionError(f"Unexpected Anthropic SSE event: {ev}")
+        prev_sig = cur_sig
+    assert counts == {"message_start": 1, "message_delta": 1, "message_stop": 1} and blk is None, counts
+    return {"content": content, "stop_reason": stop_reason, "block_types": block_types}
+
+
+def assert_anthropic_stream_matches_response(streamed: dict, body: dict) -> None:
+    def norm(content: list[dict]) -> list[dict]:
+        ids = [b.get("id") for b in content if b.get("type") == "tool_use"]
+        assert all(ids) and len(set(ids)) == len(ids), content
+        return [{**b, "id": f"tool_{ids.index(b['id'])}"} if b.get("type") == "tool_use" else b for b in content]
+    assert streamed["stop_reason"] == body["stop_reason"] and norm(streamed["content"]) == norm(body["content"])
 
 # Basic message tests
 
@@ -70,8 +123,9 @@ def test_anthropic_messages_basic():
     assert isinstance(res.body["usage"]["input_tokens"], int), "input_tokens should be integer"
     assert isinstance(res.body["usage"]["output_tokens"], int), "output_tokens should be integer"
     assert res.body["usage"]["output_tokens"] > 0, "Should have generated some tokens"
-    # Anthropic API should NOT include timings
-    assert "timings" not in res.body, "Anthropic API should not include timings field"
+    # llama-server extension: timings are included so clients can read generation speed
+    assert "timings" in res.body, "Anthropic API should include timings field"
+    assert res.body["timings"]["predicted_n"] > 0
 
 
 def test_anthropic_messages_with_system():
@@ -199,11 +253,14 @@ def test_anthropic_messages_streaming():
     assert message_delta["delta"]["stop_reason"] in ["end_turn", "max_tokens"]
     assert "usage" in message_delta
     assert message_delta["usage"]["output_tokens"] > 0
+    assert "timings" in message_delta, "message_delta should include timings"
+    assert message_delta["timings"]["predicted_n"] > 0
 
     # Check message_stop
     message_stop = next(e for e in events if e["type"] == "message_stop")
     # message_stop should NOT have timings for Anthropic API
     assert "timings" not in message_stop, "Anthropic streaming should not include timings"
+    assert assert_anthropic_stream_valid(events)["block_types"] == ["text"]
 
 
 # Token counting tests
@@ -261,9 +318,10 @@ def test_anthropic_count_tokens_no_max_tokens():
 
 # Tool use tests
 
-def test_anthropic_tool_use_basic():
+def test_anthropic_tool_use_basic(tool_server):
     """Test basic tool use"""
-    server.jinja = True
+    global server
+    server = tool_server
     server.start()
 
     res = server.make_request("POST", "/v1/messages", data={
@@ -290,22 +348,14 @@ def test_anthropic_tool_use_basic():
 
     assert res.status_code == 200
     assert res.body["type"] == "message"
-    assert len(res.body["content"]) > 0
+    assert res.body["stop_reason"] == "tool_use"
 
-    # Check if model used the tool (it might not always, depending on the model)
-    content_types = [block.get("type") for block in res.body["content"]]
-
-    if "tool_use" in content_types:
-        # Model used the tool
-        assert res.body["stop_reason"] == "tool_use"
-
-        # Find the tool_use block
-        tool_block = next(b for b in res.body["content"] if b.get("type") == "tool_use")
-        assert "id" in tool_block
-        assert "name" in tool_block
-        assert tool_block["name"] == "get_weather"
-        assert "input" in tool_block
-        assert isinstance(tool_block["input"], dict)
+    tool_blocks = [b for b in res.body["content"] if b.get("type") == "tool_use"]
+    assert len(tool_blocks) == 1, f"Expected one tool_use block, got {res.body['content']}"
+    tool_block = tool_blocks[0]
+    assert tool_block["id"]
+    assert tool_block["name"] == "get_weather"
+    assert match_regex("Paris", tool_block["input"]["location"])
 
 
 def test_anthropic_tool_result():
@@ -500,15 +550,64 @@ def test_anthropic_tool_result_error():
     assert res.body["type"] == "message"
 
 
-def test_anthropic_tool_streaming():
-    """Test streaming with tool use"""
+def test_anthropic_tool_reference():
+    """Anthropic defer_loading and tool_reference convert to their OpenAI forms (behaviour: test_tool_call.py)"""
     server.jinja = True
+    server.chat_template_file = '../../../models/templates/LFM3.jinja'
     server.start()
 
-    res = server.make_stream_request("POST", "/v1/messages", data={
+    search = {"name": "tool_search", "description": "Search for available tools by keyword",
+              "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}
+    purchase = {"name": "markItemPurchased", "description": "Mark an item as purchased",
+                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}
+
+    anthropic = server.make_request("POST", "/v1/messages/count_tokens", data={
+        "model": "test",
+        "tools": [
+            {"name": t["name"], "description": t["description"], "input_schema": t["parameters"], **extra}
+            for t, extra in ((search, {}), (purchase, {"defer_loading": True}))
+        ],
+        "messages": [
+            {"role": "user", "content": "Mark item abc as purchased"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_1", "name": "tool_search", "input": {"query": "purchase"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1",
+                 "content": [{"type": "tool_reference", "tool_name": "markItemPurchased"}]},
+            ]},
+        ],
+    })
+    oai = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "tools": [
+            {"type": "function", "function": search},
+            {"type": "function", "function": {**purchase, "defer_loading": True}},
+        ],
+        "messages": [
+            {"role": "user", "content": "Mark item abc as purchased"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "tool_search", "arguments": "{\"query\": \"purchase\"}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_1",
+             "content": [{"type": "tool_reference", "name": "markItemPurchased"}]},
+        ],
+    })
+    assert anthropic.status_code == 200, anthropic.body
+    assert oai.status_code == 200, oai.body
+    assert anthropic.body["input_tokens"] == oai.body["input_tokens"]
+
+
+def test_anthropic_tool_streaming(tool_server):
+    """Test streaming with tool use"""
+    global server
+    server = tool_server
+    server.start()
+
+    req = {
         "model": "test",
         "max_tokens": 200,
-        "stream": True,
+        "temperature": 0.0, "top_k": 1, "top_p": 1.0,
         "tools": [{
             "name": "calculator",
             "description": "Calculate math",
@@ -523,34 +622,16 @@ def test_anthropic_tool_streaming():
         "messages": [
             {"role": "user", "content": "Calculate 2+2"}
         ]
-    })
+    }
 
-    events = []
-    for data in res:
-        events.append(data)
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200
 
-    event_types = [e["type"] for e in events]
+    streamed = assert_anthropic_stream_valid(list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True})))
 
-    # Should have basic events
-    assert "message_start" in event_types
-    assert "message_stop" in event_types
-
-    # If tool was used, check for proper tool streaming
-    if any(e.get("type") == "content_block_start" and
-           e.get("content_block", {}).get("type") == "tool_use"
-           for e in events):
-        # Find tool use block start
-        tool_starts = [e for e in events if
-                      e.get("type") == "content_block_start" and
-                      e.get("content_block", {}).get("type") == "tool_use"]
-
-        assert len(tool_starts) > 0, "Should have tool_use content_block_start"
-
-        # Check index is correct (should be 0 if no text, 1 if there's text)
-        tool_start = tool_starts[0]
-        assert "index" in tool_start
-        assert tool_start["content_block"]["type"] == "tool_use"
-        assert "name" in tool_start["content_block"]
+    tool_blocks = [b for b in streamed["content"] if b["type"] == "tool_use"]
+    assert len(tool_blocks) == 1 and tool_blocks[0]["name"] == "calculator" and match_regex("2 *\\+ *2", tool_blocks[0]["input"]["expression"]) and streamed["stop_reason"] == "tool_use", streamed
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Vision/multimodal tests
@@ -780,6 +861,19 @@ def test_anthropic_streaming_content_block_indices():
     start_indices = set(e["index"] for e in block_starts)
     stop_indices = set(e["index"] for e in block_stops)
     assert start_indices == stop_indices, "content_block_stop indices should match content_block_start indices"
+    assert_anthropic_stream_valid(events)
+
+
+def test_anthropic_reasoning_and_text_streaming_parity():
+    global server
+    server.jinja, server.reasoning_format, server.chat_template_file = True, "deepseek", "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    server.start()
+    req = {"model": "test", "max_tokens": 64, "temperature": 0.0, "top_k": 1, "top_p": 1.0, "messages": [{"role": "user", "content": "Say hi"}], "extra_params": {"grammar": 'root ::= "<think>plan</think>answer"'}}
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200 and non_stream.body["stop_reason"] == "end_turn" and non_stream.body["content"] == [{"type": "thinking", "thinking": "plan", "signature": ""}, {"type": "text", "text": "answer"}]
+    streamed = assert_anthropic_stream_valid(list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True})))
+    assert streamed["block_types"] == ["thinking", "text"]
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Extended features tests
@@ -803,6 +897,32 @@ def test_anthropic_thinking():
 
     assert res.status_code == 200
     assert res.body["type"] == "message"
+
+
+def test_anthropic_output_config_effort():
+    """output_config.effort must reach the chat template, same as chat_template_kwargs.reasoning_effort"""
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/openai-gpt-oss-120b.jinja'
+    server.start()
+    effort = "low"
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    n_default = count_tokens({})
+    n_kwargs = count_tokens({"chat_template_kwargs": {"reasoning_effort": effort}})
+    n_output_config = count_tokens({"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}})
+
+    # the template renders "Reasoning: medium" by default, so the effort must change the prompt
+    assert n_kwargs != n_default
+    assert n_output_config == n_kwargs
 
 
 def test_anthropic_metadata():
@@ -1015,7 +1135,6 @@ def test_anthropic_thinking_with_reasoning_model(stream):
     server.jinja = True
     server.n_ctx = 8192
     server.n_predict = 1024
-    server.server_port = 8084
     server.start(timeout_seconds=600)  # large model needs time to download
 
     if stream:
@@ -1092,7 +1211,7 @@ def test_anthropic_thinking_with_reasoning_model(stream):
 
 # Output config / reasoning effort tests
 
-def test_anthropic_output_config_effort():
+def test_anthropic_output_config_effort_accepted():
     """Test that output_config.effort is accepted"""
     server.start()
 

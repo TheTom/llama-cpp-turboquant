@@ -263,7 +263,7 @@ std::vector<float> run_attention(
 
     ggml_tensor * out = ggml_flash_attn_ext(
         compute_ctx.get(), q, k, v, mask, 1.0f/std::sqrt(float(HEAD_DIM)), 0.0f, 0.0f);
-    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_F32));
     ggml_set_name(out, "streamed-attention-output");
 
     ggml_backend_buffer_ptr kv_buffer(
@@ -423,7 +423,7 @@ std::vector<float> run_attention_layers(
         current.out = ggml_flash_attn_ext(
             compute_ctx.get(), current.q, k, v, current.mask,
             1.0f/std::sqrt(float(HEAD_DIM)), 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(current.out, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(current.out, GGML_PREC_F32));
         tensors.push_back(current);
     }
 
@@ -1819,6 +1819,14 @@ int main() {
                 ggml_backend_cuda_kv_stream_buffer_type(baseline_runtime),
                 n_kv, n_batch, 5, 3, true, GGML_TYPE_I64, false, nullptr, true);
             ggml_backend_cuda_kv_stream_runtime_free(baseline_runtime);
+            // At this geometry, resident F16/BF16 uses ordinary full attention.
+            // The staged baseline reduces two 256-token partials.
+            // CUDA may select full-span MMA, changing accumulation order.
+            const bool full_attention_reference = type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+            const std::vector<float> ordinary = full_attention_reference ? run_attention(
+                backend.get(), inputs, ggml_backend_get_default_buffer_type(backend.get()),
+                n_kv, n_batch, 5, 3, true, GGML_TYPE_I64, false, nullptr, true)
+                : std::vector<float>{};
 
             ggml_backend_cuda_kv_stream_params resident_params{};
             resident_params.device               = 0;
@@ -1840,12 +1848,13 @@ int main() {
             const auto stats = ggml_backend_cuda_kv_stream_get_stats(resident_runtime);
             ggml_backend_cuda_kv_stream_runtime_free(resident_runtime);
 
-            if (!t.assert_equal(expected.size(), actual.size())) {
+            const std::vector<float> & reference = full_attention_reference ? ordinary : expected;
+            if (!t.assert_equal(reference.size(), actual.size())) {
                 return;
             }
             float max_abs = 0.0f;
-            for (size_t i = 0; i < expected.size(); ++i) {
-                max_abs = std::max(max_abs, std::abs(expected[i] - actual[i]));
+            for (size_t i = 0; i < reference.size(); ++i) {
+                max_abs = std::max(max_abs, std::abs(reference[i] - actual[i]));
             }
             if (!t.assert_true(ggml_type_name(type),
                     std::isfinite(max_abs) && max_abs <= 5e-4f)) {

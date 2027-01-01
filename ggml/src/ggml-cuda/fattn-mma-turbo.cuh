@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 
@@ -43,10 +43,10 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
     // turbo4 never aliases V onto K.
     constexpr bool V_is_K_view = false;
 
-    // must match the swizzled tile stride the turbo tile loaders write through
-    // (fattn-mma-f16.cuh's turbo_store_u4 / bytes_rc), same helper as the f16 kernel's launch.
-    const int stride_tile_K = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_K2, cc);
-    const int stride_tile_V = ggml_cuda_fattn_smem_swizzle::tile_stride(nbatch_V2, cc);
+    // Match the effective turbo tile widths and the shared-memory swizzle in the kernel.
+    const bool swz = turing_mma_available(cc) && nbatch_K2 % 32 == 0 && nbatch_V2 % 32 == 0;
+    const int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
+    const int stride_tile_V = swz ? nbatch_V2 : nbatch_V2 + 4;
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K, stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
     const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
@@ -69,7 +69,7 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
     fattn_kernel_t fattn_kernel;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V>;
+        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, /* bias_indexed */ false, V_is_K_view, /* use_sparse */ false, type_K, type_V, false>;
 
 #if !defined(GGML_USE_MUSA)
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
@@ -80,7 +80,7 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 #endif // !defined(GGML_USE_MUSA)
     } else {
         constexpr bool use_logit_softcap = true;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /* use_sparse */ false, type_K, type_V>;
+        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, /* bias_indexed */ false, V_is_K_view, /* use_sparse */ false, type_K, type_V, false>;
 
 #if !defined(GGML_USE_MUSA)
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
@@ -93,7 +93,8 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
 
     // need_f16_K = need_f16_V = false: launch_fattn does NOT convert turbo bytes to f16;
     // the kernel receives raw quantized KV + the true byte pitch. stream_k = true.
-    launch_fattn<DV, ncols1, ncols2>
+    // T_K_stride/T_V_stride = char: the turbo KV rows are a RAW BYTE pitch, not an element pitch
+    launch_fattn<DV, ncols1, ncols2, char, char>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
          /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
 }

@@ -35,6 +35,8 @@ typedef half2 ggml_half2;
 #elif defined(GGML_COMMON_DECL_CUDA)
 #if defined(GGML_COMMON_DECL_MUSA)
 #include <musa_fp16.h>
+#elif defined(GGML_COMMON_DECL_HGGC)
+#include <hggc_fp16.h>
 #else
 #include <cuda_fp16.h>
 #endif
@@ -74,11 +76,20 @@ typedef sycl::half2 ggml_half2;
 #if defined(GGML_COMMON_DECL)
 
 #ifndef __cplusplus
+#if !defined(__STDC_VERSION__) || (__STDC_VERSION__ < 202311L)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #ifndef static_assert
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201100L)
 #define static_assert(cond, msg) _Static_assert(cond, msg)
 #else
 #define static_assert(cond, msg) struct global_scope_noop_trick
+#endif
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic pop
 #endif
 #endif
 #endif // __cplusplus
@@ -98,6 +109,15 @@ typedef sycl::half2 ggml_half2;
 
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
+
+#define QI_TQ1_0 (QK_K / 32)
+#define QR_TQ1_0 1
+
+#define QI_TQ2_0 (QK_K / 32)
+#define QR_TQ2_0 1
+
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
 
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
@@ -197,6 +217,11 @@ typedef struct {
     uint8_t qs[QK4_0 / 2]; // nibbles / quants
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
 
 #define QK4_1 32
 typedef struct {
@@ -437,6 +462,15 @@ typedef struct {
 } block_tq3_4s;                         // 56 bytes total
 static_assert(sizeof(block_tq3_4s) == 56, "wrong tq3_4s block size");
 
+// Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)
+    uint8_t qh[QK_PTQ1_0 / 64];                       // 4 elements per byte
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
+
 //
 // Super-block quantization structures
 //
@@ -505,6 +539,10 @@ typedef struct {
     uint8_t qs[QK_K/2];           // quants, low 4 bits
 } block_q5_K;
 static_assert(sizeof(block_q5_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2 + QK_K/8, "wrong q5_K block size/padding");
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 // 6-bit quantization
 // weight is represented as x = a * q
@@ -1296,7 +1334,7 @@ GGML_TABLE_END()
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

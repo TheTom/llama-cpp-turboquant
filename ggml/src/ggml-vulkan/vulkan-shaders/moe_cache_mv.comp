@@ -524,7 +524,7 @@ float dot_block_iq2_xxs(const block_iq2_xxs w, const uint ab) {
         for (int l = 0; l < 4; l++) {
             const uint idx = (aux32_g >> (8u * uint(l))) & 0xFFu;
             const uint signs = moe_cache_ksigns7((aux32_s >> (7u * uint(l))) & 127u);
-            const uvec2 e = iq2xxs_grid_const[idx];
+            const uvec2 e = iq_grid[IQ2XXS_GRID_OFFSET / 8 + idx];
             for (int i = 0; i < 8; i++) {
                 const uint byte = (i < 4) ? ((e.x >> (8u * uint(i))) & 0xFFu)
                                           : ((e.y >> (8u * uint(i - 4))) & 0xFFu);
@@ -555,7 +555,7 @@ float dot_block_iq2_xs(const block_iq2_xs w, const uint ab) {
             const uint q2w = uint(w.qs[4*ib32 + l]);
             const uint idx = q2w & 511u;
             const uint signs = moe_cache_ksigns7((q2w >> 9u) & 127u);
-            const uvec2 e = iq2xs_grid_const[idx];
+            const uvec2 e = iq_grid[IQ2XS_GRID_OFFSET / 8 + idx];
             int sumi = 0;
             for (int i = 0; i < 8; i++) {
                 const uint byte = (i < 4) ? ((e.x >> (8u * uint(i))) & 0xFFu)
@@ -587,7 +587,7 @@ float dot_block_iq2_s(const block_iq2_s w, const uint ab) {
         for (int l = 0; l < 4; l++) {
             const uint idx = uint(w.qs[4*ib32 + l]) | ((qh << (8u - 2u*uint(l))) & 0x300u);
             const uint sg = uint(w.qs[32 + 4*ib32 + l]);
-            const uvec2 e = iq2s_grid_const[idx];
+            const uvec2 e = iq_grid[IQ2S_GRID_OFFSET / 8 + idx];
             int sumi = 0;
             for (int i = 0; i < 8; i++) {
                 const uint byte = (i < 4) ? ((e.x >> (8u * uint(i))) & 0xFFu)
@@ -617,8 +617,8 @@ float dot_block_iq3_xxs(const block_iq3_xxs w, const uint ab) {
         const block_q8_1 a = data_act[ab + uint(ib32)];
         int sumi = 0;
         for (int l = 0; l < 4; l++) {
-            const uint e1 = iq3xxs_grid_const[uint(w.qs[8*ib32 + 2*l + 0])];
-            const uint e2 = iq3xxs_grid_const[uint(w.qs[8*ib32 + 2*l + 1])];
+            const uint e1 = iq_grid[IQ3XXS_GRID_OFFSET / 4 + uint(w.qs[8*ib32 + 2*l + 0])];
+            const uint e2 = iq_grid[IQ3XXS_GRID_OFFSET / 4 + uint(w.qs[8*ib32 + 2*l + 1])];
             const uint signs = moe_cache_ksigns7((aux32 >> (7u * uint(l))) & 127u);
             for (int i = 0; i < 4; i++) {
                 const int g1 = int((e1 >> (8u * uint(i))) & 0xFFu);
@@ -647,8 +647,8 @@ float dot_block_iq3_s(const block_iq3_s w, const uint ab) {
         const block_q8_1 a = data_act[ab + uint(ib32)];
         int sumi = 0;
         for (int l = 0; l < 4; l++) {
-            const uint e1 = iq3s_grid_const[uint(w.qs[8*ib32 + 2*l + 0]) | ((qh << (8u - 2u*uint(l))) & 256u)];
-            const uint e2 = iq3s_grid_const[uint(w.qs[8*ib32 + 2*l + 1]) | ((qh << (7u - 2u*uint(l))) & 256u)];
+            const uint e1 = iq_grid[IQ3S_GRID_OFFSET / 4 + (uint(w.qs[8*ib32 + 2*l + 0]) | ((qh << (8u - 2u*uint(l))) & 256u))];
+            const uint e2 = iq_grid[IQ3S_GRID_OFFSET / 4 + (uint(w.qs[8*ib32 + 2*l + 1]) | ((qh << (7u - 2u*uint(l))) & 256u))];
             const uint sg = uint(w.signs[4*ib32 + l]);
             for (int i = 0; i < 4; i++) {
                 const int g1 = int((e1 >> (8u * uint(i))) & 0xFFu);
@@ -670,7 +670,7 @@ float dot_block_iq3_s(const block_iq3_s w, const uint ab) {
 // min term uses the q8_1 activation sum ds.y (CUDA reference).
 #if MOE_CACHE_WTYPE == 18
 float dot_block_iq1_s(const block_iq1_s w, const uint ab) {
-    // iq1s_grid_gpu_const lives under NEEDS_IQ1S_GRID_GPU in types.glsl.
+    // the IQ1S grid lives in the shared IQ grid buffer, see types.glsl
     #if !defined(NEEDS_IQ1S_GRID_GPU)
     #error "moe_cache_mv.comp: IQ1_S requires NEEDS_IQ1S_GRID_GPU"
     #endif
@@ -683,7 +683,7 @@ float dot_block_iq1_s(const block_iq1_s w, const uint ab) {
         int sumi = 0;
         for (int l = 0; l < 4; l++) {
             const uint idx = uint(w.qs[4*ib + l]) | (((qh >> (3u*uint(l))) & 7u) << 8u);
-            const uint e = iq1s_grid_gpu_const[idx];
+            const uint e = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + idx];
             for (int i = 0; i < 4; i++) {
                 const int g0 = int((e >> (8u*uint(i))) & 0xFu);
                 const int g1 = int((e >> (8u*uint(i) + 4u)) & 0xFu);
@@ -725,7 +725,7 @@ float dot_block_iq1_m(const block_iq1_m w, const uint ab) {
             const uint qhl = (l < 2) ? qh0 : qh1;
             const uint idx = uint(w.qs[4*ib + l]) | ((qhl << (8u - 4u*uint(l % 2))) & 0x700u);
             const float delta = (l == 0) ? delta0 : (l == 1) ? delta1 : (l == 2) ? delta2 : delta3;
-            const uint e = iq1s_grid_gpu_const[idx];
+            const uint e = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + idx];
             int sumi = 0;
             int sumy = 0;
             for (int i = 0; i < 4; i++) {

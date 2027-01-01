@@ -104,9 +104,11 @@ int main() {
             switch (ggml_type_value) {
                 case GGML_TYPE_TQ3_1S:
                 case GGML_TYPE_TQ4_1S:
+                case GGML_TYPE_TQ3_4S:
                 case GGML_TYPE_Q5_CR:
                 case GGML_TYPE_Q6_CR:
                 case GGML_TYPE_Q8_CR:
+                case GGML_TYPE_PTQ1_0:
                     continue;
                 default:
                     break;

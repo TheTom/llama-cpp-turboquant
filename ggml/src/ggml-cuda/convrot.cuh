@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Rotates f32 rows in groups of QK8_CR with the normalized Kronecker-Hadamard
 // "ConvRot" matrix H_QK8_CR = kron(H4, ...) / sqrt(QK8_CR), matching the
