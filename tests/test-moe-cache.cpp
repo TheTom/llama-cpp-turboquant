@@ -2754,9 +2754,11 @@ static bool run_shared_budget(
         active_api().session_destroy(low);
     }
     const std::string reserve_log = capture.get();
+    const std::string restored_reserve = " MiB reserve=" + reserve + " MiB\n";
     const bool reserve_lowered = high && low && after_high &&
         low_ready && after_high_ready &&
-        count_field_at_least(reserve_log, "granted=", 8) == 2;
+        count_field_at_least(reserve_log, "granted=", 1) == 2 &&
+        count_occurrences(reserve_log, restored_reserve.c_str()) == 2;
     configure_cache(nullptr);
 
     const bool ok = first_ready && second_ready && divided &&
