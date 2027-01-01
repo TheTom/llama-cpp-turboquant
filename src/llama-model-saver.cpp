@@ -327,7 +327,13 @@ void llama_model_saver::add_kv_from_model() {
             }
         }
     }
-    add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
+    if (hparams.n_layer_nextn > 0) {
+        // MTP readers need the recurrent pattern for the trunk and NextN layers.
+        add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, std::vector<uint32_t>(
+                hparams.is_recr_impl.begin(), hparams.is_recr_impl.begin() + hparams.n_layer_all));
+    } else {
+        add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, true);
+    }
     if (hparams.n_relative > 0) {
         add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
         add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);

@@ -2945,7 +2945,61 @@ static int test_qwen4exp_mtp_shared(const size_t seed, const float stdev) {
         }
     }
 
-    LOG("Summary: Qwen4Exp MTP shared, private, and trunk-fallback tests passed\n");
+    // The saver must keep metadata for the NextN layer when writing a full export.
+    const std::string path = get_tmp_gguf_path();
+    struct temp_gguf_guard {
+        std::string path;
+        ~temp_gguf_guard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } guard { path };
+    llama_model_save_to_file(target.get(), path.c_str());
+    llama_model_ptr file_draft(llama_model_load_from_file(path.c_str(), model_params));
+    if (!file_draft || llama_model_n_layer_nextn(file_draft.get()) != 1 ||
+            !file_draft->layers.back().nextn.eh_proj || !file_draft->layers.back().nextn.embed_tokens) {
+        throw std::runtime_error("Qwen4Exp MTP GGUF did not round-trip");
+    }
+
+    ctx_params.ctx_other = target_ctx.get();
+    llama_context_ptr file_draft_ctx(llama_init_from_model(file_draft.get(), ctx_params));
+    if (!file_draft_ctx) {
+        throw std::runtime_error("file-backed Qwen4Exp MTP context failed");
+    }
+
+    common_params_speculative params;
+    params.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.draft.ctx_tgt = target_ctx.get();
+    params.draft.ctx_dft = file_draft_ctx.get();
+    params.draft.n_max   = 1;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    if (!spec) {
+        throw std::runtime_error("file-backed Qwen4Exp MTP draft failed to initialize");
+    }
+
+    const llama_tokens tokens = { 1, 2, 3 };
+    common_batch prompt(target_ctx.get());
+    for (int32_t pos = 0; pos < (int32_t) tokens.size(); ++pos) {
+        prompt.add(tokens[pos], pos, 0, true);
+    }
+    if (llama_process(target_ctx.get(), LLAMA_PROCESS_TYPE_DECODE, prompt.get()) != 0 ||
+            !common_speculative_process(spec.get(), prompt)) {
+        throw std::runtime_error("file-backed Qwen4Exp MTP prompt failed");
+    }
+
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.result   = &result;
+    dp.pos0     = tokens.size();
+    dp.id_last  = tokens.back();
+    dp.prompt   = &tokens;
+    dp.drafting = true;
+    common_speculative_draft(spec.get());
+    if (result.size() != 1) {
+        throw std::runtime_error("file-backed Qwen4Exp MTP did not draft one token");
+    }
+
+    LOG("Summary: Qwen4Exp MTP shared, private, trunk-fallback, and file round-trip tests passed\n");
     return 0;
 }
 
