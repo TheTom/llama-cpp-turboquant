@@ -118,9 +118,9 @@ disagree, the code wins and both need fixing in the same PR.
 | `GGML_CUDA_NO_MIXED_ARCH_WORKAROUND` | unset | HIP: a non-zero value turns off the mixed-arch float GEMM routing, so on a multi-GPU box whose devices differ in architecture (for example gfx1201 + gfx1200) float GEMMs go back to rocBLAS instead of ggml's own mmf/mmvf kernels. For testing a ROCm that has ROCm/rocm-libraries#4781. No effect on CUDA builds or when all devices share one architecture |
 | `GGML_TQ_DP4A`                  | unset   | CUDA: TQ decode kernel override for measurements: unset = per architecture (dp4a on NVIDIA, CDNA, RDNA2, RDNA3.0), `1`/`0` force dp4a/scalar. TQ3_1S ignores it on non-HIP builds |
 | `GGML_TURBO_MMA_FUSED`          | on      | CUDA: fused MMA flash-attention decode for turbo KV caches at 1-4 tokens per step (Turing and newer). `0` = generic dispatch: VEC for 1-token steps at head dim 128/256 (up to 2 tokens on Ada and newer), otherwise f16 conversion plus MMA-f16 |
-| `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable upstream #21038 attention rotation for K / V; needs a quantized type and a head dim that is a multiple of 64 |
-| `LLAMA_ATTN_ROT_K_NROT`         | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |
-| `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |
+| `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off (K on for `q4_0`/`q4_0`) | Enable upstream #21038 attention rotation for K / V; needs a quantized type and a head dim that is a multiple of 64. For `q4_0` K + `q4_0` V, K rotation defaults on (`LLAMA_ATTN_ROT_K_OVERRIDE=0` does not turn it off; use `LLAMA_ATTN_ROT_DISABLE=1`) |
+| `LLAMA_ATTN_ROT_K_NROT`         | `0` for default `q4_0`/`q4_0`, `64` otherwise | Rotation tile size for the upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |
+| `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides, including default `q4_0`/`q4_0` K rotation (`1` disables) |
 
 `TURBO_LAYER_ADAPTIVE` is not simply `0`. With the variable unset, Boundary V
 (mode 7) turns on automatically when the V cache type is `turbo2` and the model
@@ -131,10 +131,15 @@ so mode 7 on a `-ctv turbo3` or `-ctv turbo4` run downgrades the non-edge V
 layers to `turbo2`. The full mode legend is in `src/llama-kv-cache.cpp`
 (`kv_adaptive_mode`).
 
-Upstream attention rotation is off by default: TurboQuant manages rotation
-itself (the WHT applied at cache write is equivalent and interacts with the
-cache types). `LLAMA_ATTN_ROT_*` only affects the optional upstream rotation
-path for models that benefit from it.
+Upstream attention rotation is off by default except for the plain `q4_0` K / `q4_0` V
+pair, where K rotation defaults on with full-head rotation (`nrot=0`, largest
+power-of-two divisor of the head dim) when `head_dim % 64 == 0`. Other cache types
+(`q8_0`, `q4_1`, `q5_*`, `iq4_nl`, turbo types, and mixed `q4_0` + turbo pairs) and
+V-side rotation stay off unless requested via `LLAMA_ATTN_ROT_K_OVERRIDE=1` /
+`LLAMA_ATTN_ROT_V_OVERRIDE=1`. Use `LLAMA_ATTN_ROT_DISABLE=1` to force rotation off on
+both sides (`LLAMA_ATTN_ROT_K_OVERRIDE=0` does not disable the `q4_0`/`q4_0` default).
+Shared caches (e.g., MTP draft) inherit the parent cache's resolved rotation policy and
+tile size. TurboQuant manages its own rotation for turbo cache types.
 
 ## Model-weight quantization (TQ3_1S / TQ4_1S)
 
