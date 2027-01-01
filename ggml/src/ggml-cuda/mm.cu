@@ -426,6 +426,7 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 
     const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+    bool env_bf16 = false;
     if (env_c != nullptr) {
         std::string env_cpp = env_c;
         for (char & c : env_cpp) {
@@ -437,9 +438,22 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F16;
         } else if (env_cpp == "bf16") {
             compute_type = GGML_TYPE_BF16;
+            env_bf16 = true;
         } else if (env_cpp != "auto") {
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
+    }
+
+    // Some quant types have no BF16 dequantizer. Keep the usual F16 path when
+    // possible, or use F32 when BF16/F32 precision was explicitly requested.
+    if (compute_type == GGML_TYPE_BF16 && src0->type != GGML_TYPE_BF16 &&
+            (ggml_is_contiguously_allocated(src0) ? ggml_get_to_bf16_cuda(src0->type) == nullptr
+                                                   : ggml_get_to_bf16_nc_cuda(src0->type) == nullptr)) {
+        const bool fp16_available = ggml_is_contiguously_allocated(src0)
+            ? ggml_get_to_fp16_cuda(src0->type) != nullptr
+            : ggml_get_to_fp16_nc_cuda(src0->type) != nullptr;
+        compute_type = fast_fp16_hardware_available(cc) && prec != GGML_PREC_BF16 && prec != GGML_PREC_F32 &&
+                       !env_bf16 && fp16_available ? GGML_TYPE_F16 : GGML_TYPE_F32;
     }
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
