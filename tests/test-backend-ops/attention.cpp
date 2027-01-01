@@ -470,6 +470,49 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_turbo3_same_bytes : public test_flash_attn_ext {
+    test_flash_attn_ext_turbo3_same_bytes(int64_t n_keys, int64_t n_queries)
+        : test_flash_attn_ext(128, 128, 1, {8, 1}, n_keys, n_queries, true, false,
+                0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0,
+                {0, 1, 2, 3}, false, true) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",fixture=tq3_same_bytes";
+    }
+
+    double max_nmse_err() override { return 1e-4; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (float) ((int) ((i*71 + 11) % 509) - 254) / 512.0f;
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "k") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (float) ((int) ((i*41 + 7) % 257) - 128) / 256.0f;
+                }
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_TURBO3_0, values.data(), packed.data(), 0,
+                        ggml_nrows(t), t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> values(ggml_nelements(t));
+                for (int64_t query = 0; query < nb; ++query) {
+                    for (int64_t key = 0; key < kv; ++key) {
+                        values[(size_t) query*kv + key] = ggml_fp32_to_fp16(
+                                key <= kv - nb + query ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -1323,6 +1366,9 @@ struct test_flash_attn_ext_turbo4_vec : public test_flash_attn_ext {
 };
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // CPU and device consume the same deterministic Turbo3 cache bytes.
+    test_cases.emplace_back(new test_flash_attn_ext_turbo3_same_bytes(64, 64));
+    test_cases.emplace_back(new test_flash_attn_ext_turbo3_same_bytes(257, 1));
     // Gemma 4 global layers: head dim 512 with mixed turbo K/V pairs
     for (auto kv_types : std::vector<std::pair<ggml_type, ggml_type>>{
             {GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO4_0}, {GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0},

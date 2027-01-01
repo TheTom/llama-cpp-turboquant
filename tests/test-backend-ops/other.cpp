@@ -4122,6 +4122,57 @@ struct test_set_rows_turbo3 : public test_case {
     }
 };
 
+struct test_set_rows_turbo3_exact : public test_set_rows_turbo3 {
+    explicit test_set_rows_turbo3_exact(int64_t head_dim)
+        : test_set_rows_turbo3(GGML_TYPE_I64, head_dim, 16, 7) {}
+
+    std::string vars() override {
+        return test_set_rows_turbo3::vars() + ",fixture=tq3_exact";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_TURBO3_0, ne0, ne1);
+        ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, r);
+        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, r);
+        ggml_set_name(dst, "dst");
+        ggml_set_name(src, "src");
+        ggml_set_name(row_idxs, "row_idxs");
+        ggml_tensor * written = ggml_set_rows(ctx, dst, src, row_idxs);
+        ggml_set_name(written, "out");
+        return written;
+    }
+
+    bool compare_raw_bytes(const ggml_tensor * t) override {
+        return t->op == GGML_OP_SET_ROWS && t->type == GGML_TYPE_TURBO3_0;
+    }
+
+    double max_nmse_err() override { return 1e-4; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "src") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (float) ((int) ((i*37 + 13) % 1021) - 510) / 1024.0f;
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "dst") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = (float) ((int) ((i*29 + 17) % 509) - 254) / 512.0f;
+                }
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_TURBO3_0, values.data(), packed.data(), 0, t->ne[1], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+            } else if (strcmp(t->name, "row_idxs") == 0) {
+                std::vector<int64_t> indices(ggml_nelements(t));
+                for (size_t i = 0; i < indices.size(); ++i) indices[i] = (int64_t) ((i*5 + 3) % (size_t) ne1);
+                ggml_backend_tensor_set(t, indices.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 struct test_set_rows_turbo4 : public test_case {
     const ggml_type type_idx;
     const int64_t ne0; // head dim (must be multiple of 128)
@@ -4374,6 +4425,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
 
     // SET_ROWS with turbo3 destination: quantize then dequant round-trip
+    for (int64_t ne0 : {128, 256, 512}) {
+        test_cases.emplace_back(new test_set_rows_turbo3_exact(ne0));
+    }
     // Small tensors (single-dim dispatch)
     for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
         for (int64_t ne0 : {128, 256, 512}) {

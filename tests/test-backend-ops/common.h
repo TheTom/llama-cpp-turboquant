@@ -339,6 +339,11 @@ struct test_case {
         return nmse(a, b, n);
     }
 
+    virtual bool compare_raw_bytes(const ggml_tensor * t) {
+        GGML_UNUSED(t);
+        return false;
+    }
+
     virtual float grad_eps() {
         return 1e-1f;
     }

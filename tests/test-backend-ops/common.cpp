@@ -1373,6 +1373,22 @@ test_status_t test_case::eval(ggml_backend_t backend1,
             }
         }
 
+        if (ud->tc->compare_raw_bytes(t1)) {
+            std::vector<uint8_t> raw1(ggml_nbytes(t1));
+            std::vector<uint8_t> raw2(ggml_nbytes(t2));
+            ggml_backend_tensor_get(t1, raw1.data(), 0, raw1.size());
+            ggml_backend_tensor_get(t2, raw2.data(), 0, raw2.size());
+            if (raw1.size() != raw2.size()) {
+                printf("[%s] raw byte count mismatch ", ggml_op_desc(t1));
+                ud->ok = false;
+            } else if (raw1 != raw2) {
+                const auto mismatch = std::mismatch(raw1.begin(), raw1.end(), raw2.begin());
+                printf("[%s] raw byte mismatch at %zu ", ggml_op_desc(t1),
+                        (size_t) (mismatch.first - raw1.begin()));
+                ud->ok = false;
+            }
+        }
+
         std::vector<float> f1 = tensor_to_float(t1);
         std::vector<float> f2 = tensor_to_float(t2);
 
