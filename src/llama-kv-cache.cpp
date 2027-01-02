@@ -225,7 +225,8 @@ llama_kv_cache_attn_rot_policy llama_kv_cache_resolve_attn_rot_policy(
         // full-head rotation (nrot=0, largest power-of-2 dividing head_dim) to
         // match the measured LLAMA_ATTN_ROT_K_NROT=0 arm. Other types (q8_0, q4_1,
         // q5_*, iq4_nl, turbo*, and mixed q4_0+turbo) remain default-off.
-        if (type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 && k_rot_supported) {
+        // K-only MLA caches have no stored V row even when type_v is q4_0.
+        if (type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 && n_embd_head_v_all != 0 && k_rot_supported) {
             res.rot_k = true;
             if (!has_k_nrot && !k_ov_on) {
                 res.k_nrot = 0;
