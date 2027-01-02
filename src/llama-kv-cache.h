@@ -40,6 +40,32 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_k(
 ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
         int mode, ggml_type type_k, ggml_type type_v, uint32_t il, uint32_t n_layer);
 
+// Resolved attention rotation policy (see llama-kv-cache.cpp). Exposed so
+// unit tests can cover defaults, overrides, global disable, and MTP inheritance.
+struct llama_kv_cache_attn_rot_policy {
+    bool    rot_k  = false;
+    bool    rot_v  = false;
+    int32_t k_nrot = 64; // 0 = largest power-of-2 dividing head_dim
+};
+
+llama_kv_cache_attn_rot_policy llama_kv_cache_resolve_attn_rot_policy(
+        const llama_kv_cache_attn_rot_policy * parent,
+        ggml_type    type_k,
+        ggml_type    type_v,
+        int32_t      n_embd_head_k_all,
+        int32_t      n_embd_head_v_all,
+        uint32_t     n_embd_head_k,
+        uint32_t     n_embd_head_v,
+        bool         is_deepseek_indexer_k,
+        const char * env_disable,
+        const char * env_k_override,
+        const char * env_v_override,
+        const char * env_k_nrot);
+
+int32_t llama_kv_cache_resolve_attn_rot_k_nrot(
+        int32_t requested_nrot,
+        int32_t n_embd_head_k_all);
+
 //
 // llama_kv_cache
 //
@@ -317,9 +343,10 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
-    // env: LLAMA_ATTN_ROT_DISABLE
-    bool attn_rot_k = false;
-    bool attn_rot_v = false;
+    // env: LLAMA_ATTN_ROT_DISABLE (suppresses optional rotation; preserves required indexer K)
+    bool    attn_rot_k      = false;
+    bool    attn_rot_v      = false;
+    int32_t attn_rot_k_nrot = 64; // 0 = largest power-of-2 dividing head_dim
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
