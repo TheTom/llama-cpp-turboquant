@@ -323,6 +323,43 @@ int main() {
         t.assert_equal(int32_t(0), d_zero.k_nrot);
     });
 
+    t.test("q4 default applies to stored V caches, not K-only caches", [](testing & t) {
+        const auto k_only = llama_kv_cache_resolve_attn_rot_policy(
+                nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                128, 0, 128, 128, false,
+                nullptr, nullptr, nullptr, nullptr);
+        t.assert_true("K-only q4 cache stays default off", !k_only.rot_k && !k_only.rot_v);
+
+        const auto varying_v = llama_kv_cache_resolve_attn_rot_policy(
+                nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                256, -1, 256, 256, false,
+                nullptr, nullptr, nullptr, nullptr);
+        t.assert_true("real V cache with mixed head widths keeps q4 default", varying_v.rot_k && !varying_v.rot_v);
+        t.assert_equal(int32_t(0), varying_v.k_nrot);
+
+        const auto forced = llama_kv_cache_resolve_attn_rot_policy(
+                nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                128, 0, 128, 128, false,
+                nullptr, "1", nullptr, nullptr);
+        t.assert_true("K-only explicit K override remains available", forced.rot_k && !forced.rot_v);
+        t.assert_equal(int32_t(64), forced.k_nrot);
+
+        const auto required = llama_kv_cache_resolve_attn_rot_policy(
+                nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                128, 0, 128, 128, true,
+                "1", nullptr, nullptr, nullptr);
+        t.assert_true("required K-only indexer survives DISABLE", required.rot_k && !required.rot_v);
+        t.assert_equal(int32_t(0), required.k_nrot);
+
+        const llama_kv_cache_attn_rot_policy parent_on = { true, false, 0 };
+        const auto shared = llama_kv_cache_resolve_attn_rot_policy(
+                &parent_on, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                128, 0, 128, 128, false,
+                "1", nullptr, nullptr, nullptr);
+        t.assert_true("shared K-only cache inherits parent policy", shared.rot_k && !shared.rot_v);
+        t.assert_equal(int32_t(0), shared.k_nrot);
+    });
+
     t.test("non-q4_0, mixed pairs, and head-size guards stay off by default", [](testing & t) {
         const std::pair<ggml_type, ggml_type> default_off_pairs[] = {
             { GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0   },
@@ -548,7 +585,7 @@ int main() {
                 const bool disable_on = c.env_disable != nullptr && std::atoi(c.env_disable) != 0;
                 const bool k_ov_on    = c.env_k_override != nullptr && std::atoi(c.env_k_override) != 0;
                 const int64_t expected_mla =
-                    (!disable_on && (tk == GGML_TYPE_Q4_0 || k_ov_on)) ? 64 : -1;
+                    (!disable_on && k_ov_on) ? 64 : -1;
                 check_k_rot_tensor(t, (prefix + " mla k_rot matches non-indexer policy").c_str(), *dsa.get_mla(), expected_mla);
             }
         }
