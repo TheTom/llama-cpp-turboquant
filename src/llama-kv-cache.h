@@ -343,7 +343,7 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
-    // env: LLAMA_ATTN_ROT_DISABLE
+    // env: LLAMA_ATTN_ROT_DISABLE (suppresses optional rotation; preserves required indexer K)
     bool    attn_rot_k      = false;
     bool    attn_rot_v      = false;
     int32_t attn_rot_k_nrot = 64; // 0 = largest power-of-2 dividing head_dim

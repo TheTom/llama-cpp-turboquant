@@ -1,11 +1,23 @@
+#include "common.h"
+#include "ggml-backend.h"
 #include "ggml.h"
+#include "gguf.h"
+#include "llama-arch.h"
+#include "llama-cpp.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache.h"
+#include "llama-model-saver.h"
 #include "llama-model.h"
 #include "testing.h"
 
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <memory>
+#include <random>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 static void set_env_var(const char * name, const char * value) {
@@ -90,6 +102,120 @@ static void check_k_rot_tensor(testing & t, const char * label, const llama_kv_c
     }
 }
 
+struct rot_env_case {
+    const char * label;
+    const char * env_disable;
+    const char * env_k_override;
+    const char * env_v_override;
+    const char * env_k_nrot;
+};
+
+static const rot_env_case k_indexer_cases[] = {
+    { "default",                           nullptr, nullptr, nullptr, nullptr },
+    { "DISABLE=1",                         "1",     nullptr, nullptr, nullptr },
+    { "K_OVERRIDE=1",                      nullptr, "1",     nullptr, nullptr },
+    { "NROT=64",                           nullptr, nullptr, nullptr, "64"    },
+    { "K_OVERRIDE=1+NROT=64",              nullptr, "1",     nullptr, "64"    },
+    { "DISABLE=1+K_OV=1+V_OV=1+NROT=64",   "1",     "1",     "1",     "64"    },
+};
+
+static std::unique_ptr<llama_model> make_dummy_deepseek32_model(uint32_t indexer_head_size) {
+    llama_model_params mparams = llama_model_default_params();
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_DEEPSEEK32, mparams));
+    model->arch = LLM_ARCH_DEEPSEEK32;
+    model->hparams.no_alloc = true;
+    model->hparams.n_layer_all = 2;
+    model->hparams.n_layer_nextn = 0;
+    model->hparams.n_embd = 128;
+    model->hparams.n_embd_head_k_full = 576;
+    model->hparams.n_embd_head_v_full = 512;
+    model->hparams.n_embd_head_k_swa = 576;
+    model->hparams.n_embd_head_v_swa = 512;
+    model->hparams.n_embd_head_k_mla_impl = 192;
+    model->hparams.n_embd_head_v_mla_impl = 128;
+    model->hparams.indexer_head_size = indexer_head_size;
+    model->hparams.indexer_n_head = 1;
+    model->hparams.indexer_top_k = 8;
+    model->hparams.n_head_arr.fill(1);
+    model->hparams.n_head_kv_arr.fill(1);
+    model->hparams.swa_type = LLAMA_SWA_TYPE_NONE;
+    model->hparams.n_swa = 0;
+    model->hparams.n_rot_full = 64;
+    model->hparams.n_rot_swa = 64;
+    model->hparams.n_ctx_train = 128;
+    return model;
+}
+
+static void fill_random_tensor(ggml_tensor * tensor, void * userdata) {
+    size_t seed = *(const size_t *) userdata;
+    seed ^= std::hash<std::string>{}(tensor->name);
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+
+    const int64_t ne = ggml_nelements(tensor);
+    if (tensor->type == GGML_TYPE_F32) {
+        std::vector<float> tmp(ne);
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[i] = dis(gen);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(ne);
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[i] = ggml_fp32_to_fp16(dis(gen));
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else {
+        GGML_ABORT("unexpected synthetic tensor type");
+    }
+}
+
+static gguf_context_ptr make_synthetic_deepseek32_gguf(uint32_t indexer_head_size) {
+    gguf_context_ptr ret(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_DEEPSEEK32, ret.get());
+    const uint32_t n_ctx   = 128;
+    const uint32_t n_vocab = 128;
+    const uint32_t n_embd  = 128;
+    const uint32_t n_head  = 1;
+    const uint32_t n_ff    = 192;
+    const uint32_t n_layer = 2;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_DEEPSEEK32));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                   n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+    ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,    uint32_t(1));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         uint32_t(576));
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       uint32_t(512));
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,     uint32_t(192));
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,   uint32_t(128));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,      1e-5f);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,        uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,       uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, indexer_head_size);
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,   n_ff);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                 uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,            uint32_t(1));
+    ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,          uint32_t(1));
+    ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,           uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_GROUP_SCALE,           1.0f);
+    ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,            uint32_t(1));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,              "no_vocab");
+    return ret;
+}
+
+static bool silent_progress(float, void *) {
+    return true;
+}
+
 int main() {
     testing t;
 
@@ -161,7 +287,7 @@ int main() {
         t.assert_equal(int32_t(0), v_ov1.k_nrot);
     });
 
-    t.test("global disable turns off default, overrides, and indexer", [](testing & t) {
+    t.test("global disable suppresses optional rotation while preserving required indexer", [](testing & t) {
         const auto d_default = llama_kv_cache_resolve_attn_rot_policy(
                 nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
                 256, 256, 256, 256, false,
@@ -174,11 +300,20 @@ int main() {
                 "1", "1", "1", "0");
         t.assert_true("DISABLE=1 blocks explicit K/V overrides", !d_override.rot_k && !d_override.rot_v);
 
-        const auto d_indexer = llama_kv_cache_resolve_attn_rot_policy(
-                nullptr, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
-                128, 128, 128, 128, true,
-                "1", nullptr, nullptr, nullptr);
-        t.assert_true("DISABLE=1 blocks DeepSeek indexer K rot", !d_indexer.rot_k && !d_indexer.rot_v);
+        for (const auto & [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+                { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 },
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } }) {
+            for (const auto & c : k_indexer_cases) {
+                const auto p = llama_kv_cache_resolve_attn_rot_policy(
+                        nullptr, tk, tv,
+                        128, 128, 128, 128, true,
+                        c.env_disable, c.env_k_override, c.env_v_override, c.env_k_nrot);
+                const std::string prefix = std::string(ggml_type_name(tk)) + "/" + ggml_type_name(tv) + " indexer " + c.label;
+                t.assert_true(prefix + " keeps rot_k=true, rot_v=false", p.rot_k && !p.rot_v);
+                t.assert_equal(int32_t(0), p.k_nrot);
+                t.assert_equal(int32_t(128), llama_kv_cache_resolve_attn_rot_k_nrot(p.k_nrot, 128));
+            }
+        }
 
         const auto d_zero = llama_kv_cache_resolve_attn_rot_policy(
                 nullptr, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
@@ -219,13 +354,13 @@ int main() {
         t.assert_true("q8_0/q8_0 K_OVERRIDE=1 enables K rot", q8_ov.rot_k && !q8_ov.rot_v);
         t.assert_equal(int32_t(64), q8_ov.k_nrot);
 
-        // DeepSeek indexer stays on with nrot=64 default.
+        // DeepSeek indexer stays on with full-head width (nrot=0).
         const auto ds_idx = llama_kv_cache_resolve_attn_rot_policy(
                 nullptr, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
                 128, 128, 128, 128, true,
                 nullptr, nullptr, nullptr, nullptr);
         t.assert_true("DeepSeek indexer K rot stays on", ds_idx.rot_k && !ds_idx.rot_v);
-        t.assert_equal(int32_t(64), ds_idx.k_nrot);
+        t.assert_equal(int32_t(0), ds_idx.k_nrot);
 
         // Head-size guards preserved for q4_0/q4_0.
         const auto head96 = llama_kv_cache_resolve_attn_rot_policy(
@@ -370,6 +505,121 @@ int main() {
                     /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, /*mem_other=*/nullptr,
                     nullptr, nullptr, nullptr);
             check_k_rot_tensor(t, "q8_0/q8_0 stays off by default", q8, -1);
+        }
+
+        // 6. Non-indexer NROT=64 builds 64x64 k_rot.
+        {
+            scoped_rot_env env;
+            set_env_var("LLAMA_ATTN_ROT_K_NROT", "64");
+            llama_kv_cache kv(
+                    model, model.hparams, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                    /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+                    /*kv_size=*/64, /*n_seq_max=*/1, /*n_pad=*/1,
+                    /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, /*mem_other=*/nullptr,
+                    nullptr, nullptr, nullptr);
+            check_k_rot_tensor(t, "non-indexer q4_0/q4_0 + NROT=64 builds 64x64 k_rot", kv, 64);
+        }
+    });
+
+    t.test("DeepSeek32 DSA indexer retains full-head 128x128 k_rot across q4_0/q8_0 modes", [](testing & t) {
+        std::unique_ptr<llama_model> model_ptr = make_dummy_deepseek32_model(128);
+        const llama_model & model = *model_ptr;
+
+        for (const auto & [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+                { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 },
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } }) {
+            for (const auto & c : k_indexer_cases) {
+                scoped_rot_env env;
+                set_env_var("LLAMA_ATTN_ROT_DISABLE",    c.env_disable);
+                set_env_var("LLAMA_ATTN_ROT_K_OVERRIDE", c.env_k_override);
+                set_env_var("LLAMA_ATTN_ROT_V_OVERRIDE", c.env_v_override);
+                set_env_var("LLAMA_ATTN_ROT_K_NROT",     c.env_k_nrot);
+
+                llama_kv_cache_dsa dsa(
+                        model, tk, tv,
+                        /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+                        /*kv_size=*/64, /*n_seq_max=*/1, /*n_pad=*/1,
+                        /*n_swa=*/0, LLAMA_SWA_TYPE_NONE,
+                        nullptr, nullptr, nullptr);
+
+                const std::string prefix = std::string(ggml_type_name(tk)) + "/" + ggml_type_name(tv) + " " + c.label;
+                check_k_rot_tensor(t, (prefix + " lid k_rot is 128x128").c_str(), *dsa.get_lid(), 128);
+
+                const bool disable_on = c.env_disable != nullptr && std::atoi(c.env_disable) != 0;
+                const bool k_ov_on    = c.env_k_override != nullptr && std::atoi(c.env_k_override) != 0;
+                const int64_t expected_mla =
+                    (!disable_on && (tk == GGML_TYPE_Q4_0 || k_ov_on)) ? 64 : -1;
+                check_k_rot_tensor(t, (prefix + " mla k_rot matches non-indexer policy").c_str(), *dsa.get_mla(), expected_mla);
+            }
+        }
+    });
+
+    t.test("synthetic DeepSeek32 reserve and forward pass across q4_0/q8_0 modes", [](testing & t) {
+        gguf_context_ptr gguf_ctx = make_synthetic_deepseek32_gguf(128);
+        std::vector<ggml_backend_dev_t> cpu_only = { nullptr };
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_progress;
+        mparams.devices = cpu_only.data();
+        mparams.n_gpu_layers = 0;
+        size_t seed = 42;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), fill_random_tensor, &seed, mparams));
+        t.assert_true("synthetic deepseek32 model initialized", model != nullptr);
+        if (!model) {
+            return;
+        }
+
+        const std::vector<llama_token> tokens = { 1, 2, 3, 4 };
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        for (const auto & [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+                { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 },
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } }) {
+            for (const auto & c : k_indexer_cases) {
+                scoped_rot_env env;
+                set_env_var("LLAMA_ATTN_ROT_DISABLE",    c.env_disable);
+                set_env_var("LLAMA_ATTN_ROT_K_OVERRIDE", c.env_k_override);
+                set_env_var("LLAMA_ATTN_ROT_V_OVERRIDE", c.env_v_override);
+                set_env_var("LLAMA_ATTN_ROT_K_NROT",     c.env_k_nrot);
+
+                llama_context_params cparams = llama_context_default_params();
+                cparams.n_ctx = 64;
+                cparams.n_batch = 16;
+                cparams.n_ubatch = 16;
+                cparams.n_threads = 4;
+                cparams.n_threads_batch = 4;
+                cparams.type_k = tk;
+                cparams.type_v = tv;
+                cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+                const std::string prefix = std::string(ggml_type_name(tk)) + "/" + ggml_type_name(tv) + " " + c.label;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+                t.assert_true(prefix + " graph reserve succeeded", lctx != nullptr);
+                if (!lctx) {
+                    continue;
+                }
+
+                llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
+                for (uint32_t pos = 0; pos < tokens.size(); ++pos) {
+                    common_batch_add(batch, tokens[pos], (llama_pos) pos, { 0 }, pos + 1 == tokens.size());
+                }
+                const int rc = llama_decode(lctx.get(), batch);
+                t.assert_equal(0, rc);
+
+                bool all_finite = true;
+                if (rc == 0) {
+                    const float * logits = llama_get_logits_ith(lctx.get(), (int32_t) tokens.size() - 1);
+                    for (uint32_t j = 0; j < n_vocab; ++j) {
+                        if (!std::isfinite(logits[j])) {
+                            all_finite = false;
+                            break;
+                        }
+                    }
+                } else {
+                    all_finite = false;
+                }
+                t.assert_true(prefix + " logits finite", all_finite);
+                llama_batch_free(batch);
+            }
         }
     });
 

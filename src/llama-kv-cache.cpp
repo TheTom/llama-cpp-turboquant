@@ -209,45 +209,45 @@ llama_kv_cache_attn_rot_policy llama_kv_cache_resolve_attn_rot_policy(
     res.rot_v  = false;
     res.k_nrot = has_k_nrot ? atoi(env_k_nrot) : 64;
 
-    if (attn_rot_disable) {
-        return res;
-    }
+    if (!attn_rot_disable) {
+        // Rotation requires a quantized cache type, uniform head dim across layers,
+        // and head_dim % 64 == 0 (upstream #21038 requirements).
+        const bool k_rot_supported =
+            n_embd_head_k_all > 0 &&
+            ggml_is_quantized(type_k) &&
+            n_embd_head_k % 64 == 0;
+        const bool v_rot_supported =
+            n_embd_head_v_all > 0 &&
+            ggml_is_quantized(type_v) &&
+            n_embd_head_v % 64 == 0;
 
-    // Rotation requires a quantized cache type, uniform head dim across layers,
-    // and head_dim % 64 == 0 (upstream #21038 requirements).
-    const bool k_rot_supported =
-        n_embd_head_k_all > 0 &&
-        ggml_is_quantized(type_k) &&
-        n_embd_head_k % 64 == 0;
-    const bool v_rot_supported =
-        n_embd_head_v_all > 0 &&
-        ggml_is_quantized(type_v) &&
-        n_embd_head_v % 64 == 0;
+        // Default K rotation ON only for the measured q4_0/q4_0 K/V pair, using
+        // full-head rotation (nrot=0, largest power-of-2 dividing head_dim) to
+        // match the measured LLAMA_ATTN_ROT_K_NROT=0 arm. Other types (q8_0, q4_1,
+        // q5_*, iq4_nl, turbo*, and mixed q4_0+turbo) remain default-off.
+        if (type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 && k_rot_supported) {
+            res.rot_k = true;
+            if (!has_k_nrot && !k_ov_on) {
+                res.k_nrot = 0;
+            }
+        }
 
-    // Default K rotation ON only for the measured q4_0/q4_0 K/V pair, using
-    // full-head rotation (nrot=0, largest power-of-2 dividing head_dim) to
-    // match the measured LLAMA_ATTN_ROT_K_NROT=0 arm. Other types (q8_0, q4_1,
-    // q5_*, iq4_nl, turbo*, and mixed q4_0+turbo) remain default-off.
-    if (type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 && k_rot_supported) {
-        res.rot_k = true;
-        if (!has_k_nrot && !k_ov_on) {
-            res.k_nrot = 0;
+        // Explicit per-side overrides. Note: LLAMA_ATTN_ROT_K_OVERRIDE=0 does not
+        // disable a default-on policy; use LLAMA_ATTN_ROT_DISABLE=1 to suppress
+        // optional cache rotation.
+        if (k_ov_on) {
+            res.rot_k = k_rot_supported;
+        }
+        if (v_ov_on) {
+            res.rot_v = v_rot_supported;
         }
     }
 
-    // Explicit per-side overrides. Note: LLAMA_ATTN_ROT_K_OVERRIDE=0 does not
-    // disable a default-on policy; use LLAMA_ATTN_ROT_DISABLE=1 to force off.
-    if (k_ov_on) {
-        res.rot_k = k_rot_supported;
-    }
-    if (v_ov_on) {
-        res.rot_v = v_rot_supported;
-    }
-
-    // DeepSeek V3.2/V4 DSA lightning indexer requires K rotation functionally
-    // (still respects LLAMA_ATTN_ROT_DISABLE above).
+    // DeepSeek V3.2/V4 DSA lightning indexer requires full-head K rotation
+    // functionally, even when optional cache rotation is disabled or overridden.
     if (is_deepseek_indexer_k) {
-        res.rot_k = true;
+        res.rot_k  = true;
+        res.k_nrot = 0;
     }
 
     return res;
@@ -932,8 +932,10 @@ llama_kv_cache::llama_kv_cache(
         //
         // Reported by @erazortt (TheTom/turboquant_plus#88).
         //
-        // LLAMA_ATTN_ROT_DISABLE=1 forces rotation off on both sides and blocks
-        // both the q4_0/q4_0 default and the per-side overrides.
+        // LLAMA_ATTN_ROT_DISABLE=1 suppresses optional KV-cache rotation on
+        // both sides (including the q4_0/q4_0 default and per-side overrides)
+        // while preserving DeepSeek V3.2/V4's required full-head lightning-
+        // indexer K rotation.
         const bool is_deepseek_indexer_k =
             (model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4) &&
             hparams.n_embd_head_k_full == hparams.indexer_head_size;
@@ -2320,9 +2322,10 @@ ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
 
     if (attn_rot_k) {
         // Resolved at cache construction (and inherited by shared MTP caches):
-        // default q4_0/q4_0 uses nrot=0 (largest power-of-2 dividing head_dim),
-        // matching the measured LLAMA_ATTN_ROT_K_NROT=0 arm; explicit
-        // LLAMA_ATTN_ROT_K_OVERRIDE=1 defaults to nrot=64 unless NROT is set.
+        // default q4_0/q4_0 and required DeepSeek indexer caches use nrot=0
+        // (largest power-of-2 dividing head_dim); explicit
+        // LLAMA_ATTN_ROT_K_OVERRIDE=1 on non-indexer caches defaults to nrot=64
+        // unless NROT is set.
         const int nrot = llama_kv_cache_resolve_attn_rot_k_nrot(attn_rot_k_nrot, n_embd_head_k_all);
 
         res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrot, nrot);
